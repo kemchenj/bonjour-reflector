@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"os"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcap"
+	"github.com/rs/zerolog/diode"
 )
 
 type mdnsInterface struct {
@@ -47,8 +49,12 @@ func main() {
 	a := openInterface(names[0], *mdnsDebug)
 	b := openInterface(names[1], *mdnsDebug)
 	log.Printf("reflecting mDNS: %s <-> %s", a.name, b.name)
-	go forward(a, b, *mdnsDebug)
-	forward(b, a, *mdnsDebug)
+	writer := diode.NewWriter(os.Stderr, 1024, 0, func(missed int) {
+		log.Printf("Dropped %d mDNS log lines", missed)
+	})
+	forwardLog := log.New(writer, log.Prefix(), log.Flags())
+	go forward(a, b, *mdnsDebug, forwardLog)
+	forward(b, a, *mdnsDebug, forwardLog)
 }
 
 func debugServer(port int) {
@@ -103,7 +109,7 @@ func openInterface(name string, debug bool) mdnsInterface {
 	return mdnsInterface{name: name, handle: handle, mac: intf.HardwareAddr, maxFrameLen: intf.MTU + 14}
 }
 
-func forward(src, dst mdnsInterface, debug bool) {
+func forward(src, dst mdnsInterface, debug bool, logger *log.Logger) {
 	source := gopacket.NewPacketSource(src.handle, gopacket.DecodersByLayerName["Ethernet"])
 	source.DecodeOptions.Lazy = true
 	for raw := range source.Packets() {
@@ -119,15 +125,15 @@ func forward(src, dst mdnsInterface, debug bool) {
 		if debug {
 			dstAddr = mdnsLogAddr(ips.Dst().String(), ports.Dst().String())
 		}
-		logMDNS(debug, packet.dns, src.name, "", sourceMAC, srcAddr, dstAddr)
+		logMDNS(logger, debug, packet.dns, src.name, "", sourceMAC, srcAddr, dstAddr)
 		if err := sendBonjourPacket(dst.handle, &packet, dst.mac, dst.maxFrameLen); err != nil {
-			log.Printf("%s    mDNS forwarding error src_mac=%s: %v", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), sourceMAC, err)
+			logger.Printf("%s    mDNS forwarding error src_mac=%s: %v", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), sourceMAC, err)
 			continue
 		}
 		if debug && (packet.removedAAAA > 0 || packet.updatedNSEC > 0) {
-			log.Printf("%s    rewrite removed_aaaa=%d updated_nsec=%d", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), packet.removedAAAA, packet.updatedNSEC)
+			logger.Printf("%s    rewrite removed_aaaa=%d updated_nsec=%d", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), packet.removedAAAA, packet.updatedNSEC)
 		}
-		logMDNS(debug, packet.dns, src.name, dst.name, sourceMAC, srcAddr, dstAddr)
+		logMDNS(logger, debug, packet.dns, src.name, dst.name, sourceMAC, srcAddr, dstAddr)
 	}
 	log.Fatalf("Capture stopped on %s", src.name)
 }

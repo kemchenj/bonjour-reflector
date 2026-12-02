@@ -54,12 +54,12 @@ func (event mdnsLogEvent) format(debug bool, srcAddr, dstAddr string) string {
 	return mdnsLogPath(event.SourceInterface, event.TargetInterface, srcAddr, dstAddr) + "    " + record
 }
 
-func logMDNS(debug bool, msg *dns.Msg, sourceInterface, targetInterface, sourceMAC, srcAddr, dstAddr string) {
+func logMDNS(logger *log.Logger, debug bool, msg *dns.Msg, sourceInterface, targetInterface, sourceMAC, srcAddr, dstAddr string) {
 	if targetInterface == "" && !debug {
 		return
 	}
 	for _, event := range mdnsEventsFromDNSWithDetails(msg, sourceInterface, targetInterface, sourceMAC, debug) {
-		log.Print(event.format(debug, srcAddr, dstAddr))
+		logger.Print(event.format(debug, srcAddr, dstAddr))
 	}
 }
 

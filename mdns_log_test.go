@@ -147,15 +147,13 @@ func TestLogMDNSReceiveRequiresDebug(t *testing.T) {
 			{Name: "_airplay._tcp.local.", Qtype: dns.TypePTR}},
 	}
 	var output bytes.Buffer
-	previous := log.Writer()
-	defer log.SetOutput(previous)
-	log.SetOutput(&output)
+	logger := log.New(&output, "", 0)
 
-	logMDNS(false, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
+	logMDNS(logger, false, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
 	if output.Len() != 0 {
 		t.Fatal("unexpected receive log with debug disabled")
 	}
-	logMDNS(true, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
+	logMDNS(logger, true, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
 	if !strings.Contains(output.String(), "en0 rx (192.168.1.23:49152 -> 224.0.0.251)    query PTR _airplay._tcp.local") {
 		t.Fatal(output.String())
 	}
