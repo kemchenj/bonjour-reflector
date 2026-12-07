@@ -2,159 +2,134 @@ package main
 
 import (
 	"bytes"
-	"log"
+	"errors"
 	"net"
-	"reflect"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
-
-	"github.com/miekg/dns"
 )
 
-func TestMDNSEventsFromDNSQuery(t *testing.T) {
-	msg := &dns.Msg{
-		Question: []dns.Question{
-			{Name: "_airplay._tcp.local.", Qtype: dns.TypePTR}},
+func TestAsyncLoggerQueryResponseDebugAndSanitization(t *testing.T) {
+	run := func(msg []byte, srcAddr, dstAddr netip.AddrPort, debug bool, sendErr error) string {
+		t.Helper()
+		info, ok := scanDNS(msg)
+		if !ok {
+			t.Fatal("scanDNS failed")
+		}
+		var r dnsReflector
+		var w captureDatagrams
+		if sendErr != nil {
+			w.errAt = 1
+		}
+		skipped, err := r.reflect(&w, msg, info, 1472)
+		var out bytes.Buffer
+		logger := newAsyncLogger(&out, 16)
+		logger.logPacket("en0", "vlan0", srcAddr, dstAddr, msg, info, &r, debug, skipped, err)
+		logger.close()
+		return out.String()
 	}
 
-	got := mdnsEventsFromDNS(msg, "en0", "en6", "aa:bb:cc:dd:ee:ff")
-	want := []mdnsLogEvent{
-		{
-			SourceInterface: "en0",
-			TargetInterface: "en6",
-			SrcMAC:          "aa:bb:cc:dd:ee:ff",
-			Kind:            "query",
-			RecordType:      "PTR",
-			Name:            "_airplay._tcp.local",
-		},
+	// 1. QU Query with non-5353 port in debug mode: shows rx q=QU, tx q=QM, port shown.
+	q := newTestDNS(false, 0)
+	q.addQuestion(dnsTypePTR, 1|mdnsClassFlagBit, "_airplay", "_tcp", "local")
+	got := run(q.buf, netip.MustParseAddrPort("192.168.1.23:49152"), netip.MustParseAddrPort("224.0.0.251:5353"), true, nil)
+	for _, want := range []string{
+		"en0 rx (192.168.1.23:49152 -> 224.0.0.251)    query PTR _airplay._tcp.local q=QU class=IN",
+		"en0 (192.168.1.23:49152) -> vlan0 (224.0.0.251)    query PTR _airplay._tcp.local q=QM class=IN",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("mdnsEventsFromDNS() = %#v, want %#v", got, want)
+
+	// 2. Response with PTR space, SRV, A, AAAA, NSEC, TXT sorted keys, goodbye (TTL=0), IPv6 zone stripped.
+	resp := newTestDNS(true, 0)
+	resp.addPTR(1, []string{"_airplay", "_tcp", "local"}, 120, "Living Room", "_airplay", "_tcp", "local")
+	resp.addSRV(1, []string{"Living Room", "_airplay", "_tcp", "local"}, 120, 7000, "appletv", "local")
+	resp.addA(1, []string{"appletv", "local"}, 120, [4]byte{192, 168, 1, 23})
+	resp.addA(1, []string{"old-speaker", "local"}, 0, [4]byte{192, 168, 1, 30})
+	resp.addTXT(3, []string{"Living Room", "_airplay", "_tcp", "local"}, 120, "model=AppleTV", "flags")
+	resp.addTXT(3, []string{"empty", "local"}, 120)
+	resp.addAAAA(3, []string{"appletv", "local"}, 120, net.ParseIP("fe80::1"))
+	resp.addNSEC(3, []string{"appletv", "local"}, 120, []string{"appletv", "local"}, dnsTypeA, dnsTypeAAAA)
+
+	srcV6 := netip.AddrPortFrom(netip.MustParseAddr("fe80::1%en0"), 5353)
+	dstV6 := netip.MustParseAddrPort("[ff02::fb]:5353")
+	got = run(resp.buf, srcV6, dstV6, true, nil)
+	for _, want := range []string{
+		"en0 rx (fe80::1 -> ff02::fb)    response AAAA appletv.local -> fe80::1 ttl=120 cache_flush=true class=IN",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    rewrite removed_aaaa=1 updated_nsec=1",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    response PTR _airplay._tcp.local -> Living Room._airplay._tcp.local",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    response SRV Living Room._airplay._tcp.local -> appletv.local:7000",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    goodbye A old-speaker.local -> 192.168.1.30 ttl=0",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    response TXT Living Room._airplay._tcp.local -> keys=flags,model",
+		"en0 (fe80::1) -> vlan0 (ff02::fb)    response TXT empty.local -> keys=0",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "en0 (fe80::1) -> vlan0 (ff02::fb)    response AAAA") {
+		t.Fatalf("forwarded AAAA should not appear in tx logs:\n%s", got)
+	}
+
+	// 3. Non-debug omits rx/dstAddr/details; IPv6 non-5353 formats as [ip]:port without zone.
+	gotNonDebug := run(q.buf, netip.AddrPortFrom(netip.MustParseAddr("fe80::1%en0"), 49152), dstV6, false, nil)
+	if strings.Contains(gotNonDebug, " rx ") || !strings.Contains(gotNonDebug, "en0 ([fe80::1]:49152) -> vlan0    query PTR _airplay._tcp.local\n") {
+		t.Fatalf("unexpected non-debug log:\n%s", gotNonDebug)
+	}
+
+	// 4. Forwarding error logged cleanly.
+	gotErr := run(q.buf, netip.MustParseAddrPort("192.168.1.23:5353"), netip.MustParseAddrPort("224.0.0.251:5353"), false, errors.New("tx fail"))
+	if !strings.Contains(gotErr, "en0 (192.168.1.23) -> vlan0    mDNS forwarding error: write ") {
+		t.Fatalf("unexpected error log:\n%s", gotErr)
+	}
+
+	// 5. Log injection (newlines / ANSI escapes) sanitized.
+	inj := newTestDNS(true, 0)
+	inj.addTXT(1, []string{"bad\n\x1b[31mhost", "local"}, 120, "k\x1b[0m=val")
+	gotInj := run(inj.buf, netip.MustParseAddrPort("192.168.1.23:5353"), netip.MustParseAddrPort("224.0.0.251:5353"), false, nil)
+	if strings.Count(gotInj, "\n") != 1 || !strings.Contains(gotInj, `bad\x0a\x1b[31mhost.local -> keys=k\x1b[0m`) {
+		t.Fatalf("log injection was not sanitized:\n%q", gotInj)
 	}
 }
 
-func TestMDNSEventsFromDNSResponse(t *testing.T) {
-	msg := &dns.Msg{
-		MsgHdr: dns.MsgHdr{Response: true},
-		Answer: []dns.RR{
-			&dns.PTR{Hdr: dns.RR_Header{Name: "_airplay._tcp.local.", Rrtype: dns.TypePTR, Ttl: 120, Class: dns.ClassINET}, Ptr: "Living\\ Room._airplay._tcp.local."},
-			&dns.SRV{Hdr: dns.RR_Header{Name: "Living Room._airplay._tcp.local.", Rrtype: dns.TypeSRV, Ttl: 120, Class: dns.ClassINET}, Target: "appletv.local.", Port: 7000},
-			&dns.A{Hdr: dns.RR_Header{Name: "appletv.local.", Rrtype: dns.TypeA, Ttl: 120, Class: dns.ClassINET}, A: net.IP{192, 168, 1, 23}},
-		},
-		Extra: []dns.RR{
-			&dns.TXT{Hdr: dns.RR_Header{Name: "Living Room._airplay._tcp.local.", Rrtype: dns.TypeTXT, Ttl: 120, Class: dns.ClassINET}, Txt: []string{"model=AppleTV", "flags"}},
-		},
-	}
-
-	got := mdnsEventsFromDNS(msg, "en6", "en0", "aa:bb:cc:dd:ee:ff")
-	want := []mdnsLogEvent{
-		{
-			SourceInterface: "en6",
-			TargetInterface: "en0",
-			SrcMAC:          "aa:bb:cc:dd:ee:ff",
-			Kind:            "response",
-			RecordType:      "PTR",
-			Name:            "_airplay._tcp.local",
-			Value:           "Living Room._airplay._tcp.local",
-		},
-		{
-			SourceInterface: "en6",
-			TargetInterface: "en0",
-			SrcMAC:          "aa:bb:cc:dd:ee:ff",
-			Kind:            "response",
-			RecordType:      "SRV",
-			Name:            "Living Room._airplay._tcp.local",
-			Value:           "appletv.local:7000",
-		},
-		{
-			SourceInterface: "en6",
-			TargetInterface: "en0",
-			SrcMAC:          "aa:bb:cc:dd:ee:ff",
-			Kind:            "response",
-			RecordType:      "A",
-			Name:            "appletv.local",
-			Value:           "192.168.1.23",
-		},
-		{
-			SourceInterface: "en6",
-			TargetInterface: "en0",
-			SrcMAC:          "aa:bb:cc:dd:ee:ff",
-			Kind:            "response",
-			RecordType:      "TXT",
-			Name:            "Living Room._airplay._tcp.local",
-			Value:           "keys=flags,model",
-		},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("mdnsEventsFromDNS() = %#v, want %#v", got, want)
-	}
+type blockingWriter struct {
+	gate chan struct{}
+	mu   sync.Mutex
+	buf  bytes.Buffer
 }
 
-func TestMDNSEventsFromDNSGoodbye(t *testing.T) {
-	msg := &dns.Msg{
-		MsgHdr: dns.MsgHdr{Response: true},
-		Answer: []dns.RR{
-			&dns.A{Hdr: dns.RR_Header{Name: "old-speaker.local.", Rrtype: dns.TypeA, Ttl: 0, Class: dns.ClassINET}, A: net.IP{192, 168, 1, 30}},
-		},
-	}
-
-	got := mdnsEventsFromDNS(msg, "en6", "en0", "aa:bb:cc:dd:ee:ff")
-	if len(got) != 1 || got[0].Kind != "goodbye" {
-		t.Fatalf("mdnsEventsFromDNS() = %#v, want one goodbye event", got)
-	}
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	<-w.gate
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 
-func TestMDNSEventsFromDNSDetails(t *testing.T) {
-	msg := &dns.Msg{
-		Question: []dns.Question{
-			{Name: "_airplay._tcp.local.", Qtype: dns.TypePTR, Qclass: dns.ClassINET | mdnsClassFlagBit},
-		},
-	}
+func TestAsyncLoggerBackpressureDropsAndDrains(t *testing.T) {
+	bw := &blockingWriter{gate: make(chan struct{})}
+	logger := newAsyncLogger(bw, 2)
 
-	got := mdnsEventsFromDNSWithDetails(msg, "en0", "en6", "aa:bb:cc:dd:ee:ff", true)
-	if len(got) != 1 || got[0].Details != "q=QU class=IN" {
-		t.Fatalf("mdnsEventsFromDNSWithDetails() = %#v, want QU query details", got)
-	}
+	q := newTestDNS(false, 0)
+	q.addQuestion(dnsTypePTR, 1, "_airplay", "_tcp", "local")
+	info, _ := scanDNS(q.buf)
+	var r dnsReflector
+	_, _ = r.reflect(discardDatagrams{}, q.buf, info, 1472)
 
-	msg = &dns.Msg{
-		MsgHdr: dns.MsgHdr{Response: true},
-		Answer: []dns.RR{
-			&dns.A{Hdr: dns.RR_Header{Name: "appletv.local.", Rrtype: dns.TypeA, Ttl: 120, Class: dns.ClassINET | mdnsClassFlagBit}, A: net.IP{192, 168, 1, 23}},
-		},
+	src := netip.MustParseAddrPort("192.168.1.23:5353")
+	dst := netip.MustParseAddrPort("224.0.0.251:5353")
+	for range 20 {
+		logger.logPacket("en0", "vlan0", src, dst, q.buf, info, &r, false, false, nil)
 	}
+	close(bw.gate)
+	logger.close()
 
-	got = mdnsEventsFromDNSWithDetails(msg, "en6", "en0", "aa:bb:cc:dd:ee:ff", true)
-	if len(got) != 1 || got[0].Details != "ttl=120 cache_flush=true class=IN" {
-		t.Fatalf("mdnsEventsFromDNSWithDetails() = %#v, want cache-flush response details", got)
-	}
-}
-
-func TestMDNSLogEventFormat(t *testing.T) {
-	event := mdnsLogEvent{SourceInterface: "en6", TargetInterface: "en0", SrcMAC: "aa:bb:cc:dd:ee:ff", Kind: "response", RecordType: "A", Name: "appletv.local", Value: "192.168.1.23"}
-	if got := event.format(false, mdnsLogAddr("fe80::1", "5353"), ""); got != "en6 (fe80::1) -> en0    response A appletv.local -> 192.168.1.23" {
-		t.Fatal(got)
-	}
-	event.TargetInterface = ""
-	event.Details = "ttl=120"
-	if got := event.format(true, mdnsLogAddr("192.168.1.23", "5353"), mdnsLogAddr("224.0.0.251", "5353")); got != "en6 rx (192.168.1.23 -> 224.0.0.251)    response A appletv.local -> 192.168.1.23 ttl=120 src_mac=aa:bb:cc:dd:ee:ff" {
-		t.Fatal(got)
-	}
-}
-
-func TestLogMDNSReceiveRequiresDebug(t *testing.T) {
-	msg := &dns.Msg{
-		Question: []dns.Question{
-			{Name: "_airplay._tcp.local.", Qtype: dns.TypePTR}},
-	}
-	var output bytes.Buffer
-	logger := log.New(&output, "", 0)
-
-	logMDNS(logger, false, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
-	if output.Len() != 0 {
-		t.Fatal("unexpected receive log with debug disabled")
-	}
-	logMDNS(logger, true, msg, "en0", "", "aa:bb:cc:dd:ee:ff", mdnsLogAddr("192.168.1.23", "49152"), "224.0.0.251")
-	if !strings.Contains(output.String(), "en0 rx (192.168.1.23:49152 -> 224.0.0.251)    query PTR _airplay._tcp.local") {
-		t.Fatal(output.String())
+	bw.mu.Lock()
+	out := bw.buf.String()
+	bw.mu.Unlock()
+	if !strings.Contains(out, "Dropped ") || !strings.Contains(out, "mDNS log lines") {
+		t.Fatalf("expected drop counter in output, got:\n%s", out)
 	}
 }

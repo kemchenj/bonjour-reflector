@@ -1,220 +1,308 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
-	"log"
-	"net"
-	"sort"
+	"io"
+	"net/netip"
+	"slices"
 	"strings"
-
-	"github.com/miekg/dns"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-const mdnsClassFlagBit = 0x8000
+const logTimeFmt = "2006/01/02 15:04:05.000000"
 
-type mdnsLogEvent struct {
-	SourceInterface string
-	TargetInterface string
-	SrcMAC          string
-	Kind            string
-	RecordType      string
-	Name            string
-	Value           string
-	Details         string
+var (
+	dnsTypes   = map[uint16]string{1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 13: "HINFO", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 41: "OPT", 47: "NSEC", 64: "SVCB", 65: "HTTPS", 255: "ANY"}
+	dnsClasses = map[uint16]string{1: "IN", 2: "CS", 3: "CH", 4: "HS", 254: "NONE", 255: "ANY"}
+)
+
+type logJob struct {
+	ts                       time.Time
+	srcIf, dstIf             string
+	srcAddr, dstAddr         netip.AddrPort
+	removedAAAA, updatedNSEC int
+	sendErr                  error
+	debug                    bool
+	rxLen                    int
+	buf                      *[]byte // [rxLen rxDNS][u16+txDNS]...
 }
 
-func mdnsLogAddr(host, port string) string {
-	if port == "5353" {
-		return host
-	}
-	return net.JoinHostPort(host, port)
+type asyncLogger struct {
+	out     io.Writer
+	jobs    chan logJob
+	dropped atomic.Int64
+	pool    sync.Pool
+	done    chan struct{}
 }
 
-func mdnsLogPath(src, dst, srcAddr, dstAddr string) string {
-	if dst == "" {
-		return fmt.Sprintf("%s rx (%s -> %s)", src, srcAddr, dstAddr)
-	}
-	if dstAddr == "" {
-		return fmt.Sprintf("%s (%s) -> %s", src, srcAddr, dst)
-	}
-	return fmt.Sprintf("%s (%s) -> %s (%s)", src, srcAddr, dst, dstAddr)
+func newAsyncLogger(out io.Writer, size int) *asyncLogger {
+	l := &asyncLogger{out: out, jobs: make(chan logJob, size), done: make(chan struct{})}
+	l.pool.New = func() any { b := make([]byte, 0, 2048); return &b }
+	go func() {
+		defer close(l.done)
+		var outBuf bytes.Buffer
+		outBuf.Grow(4096)
+		for j := range l.jobs {
+			outBuf.Reset()
+			if n := l.dropped.Swap(0); n > 0 {
+				fmt.Fprintf(&outBuf, "%s    Dropped %d mDNS log lines\n", j.ts.Format(logTimeFmt), n)
+			}
+			formatLogJob(&outBuf, j)
+			if outBuf.Len() > 0 {
+				_, _ = l.out.Write(outBuf.Bytes())
+			}
+			l.recycle(j.buf)
+		}
+		if n := l.dropped.Swap(0); n > 0 {
+			fmt.Fprintf(l.out, "%s    Dropped %d mDNS log lines\n", time.Now().Format(logTimeFmt), n)
+		}
+	}()
+	return l
 }
 
-func (event mdnsLogEvent) format(debug bool, srcAddr, dstAddr string) string {
-	record := fmt.Sprintf("%s %s %s", event.Kind, event.RecordType, event.Name)
-	if event.Value != "" {
-		record += " -> " + event.Value
+func (l *asyncLogger) close() { close(l.jobs); <-l.done }
+
+func (l *asyncLogger) recycle(bp *[]byte) {
+	if bp != nil && cap(*bp) <= 65536 {
+		*bp = (*bp)[:0]
+		l.pool.Put(bp)
 	}
-	if event.Details != "" {
-		record += " " + event.Details
-	}
-	if debug && event.SrcMAC != "" {
-		record += " src_mac=" + event.SrcMAC
-	}
-	return mdnsLogPath(event.SourceInterface, event.TargetInterface, srcAddr, dstAddr) + "    " + record
 }
 
-func logMDNS(logger *log.Logger, debug bool, msg *dns.Msg, sourceInterface, targetInterface, sourceMAC, srcAddr, dstAddr string) {
-	if targetInterface == "" && !debug {
+func (l *asyncLogger) logPacket(srcIf, dstIf string, srcAddr, dstAddr netip.AddrPort, rx []byte, info dnsInfo, r *dnsReflector, debug, skipped bool, sendErr error) {
+	if !debug && sendErr == nil && (skipped || (!info.isResp && u16(rx[4:]) == 0)) {
 		return
 	}
-	for _, event := range mdnsEventsFromDNSWithDetails(msg, sourceInterface, targetInterface, sourceMAC, debug) {
-		logger.Print(event.format(debug, srcAddr, dstAddr))
+	bp := l.pool.Get().(*[]byte)
+	b, rxLen := (*bp)[:0], 0
+	if debug {
+		b, rxLen = append(b, rx...), len(rx)
 	}
-}
-
-func mdnsEventsFromDNS(msg *dns.Msg, sourceInterface, targetInterface string, sourceMAC string) []mdnsLogEvent {
-	return mdnsEventsFromDNSWithDetails(msg, sourceInterface, targetInterface, sourceMAC, false)
-}
-
-func mdnsEventsFromDNSWithDetails(msg *dns.Msg, sourceInterface, targetInterface string, sourceMAC string, includeDetails bool) []mdnsLogEvent {
-	if msg == nil {
-		return nil
-	}
-
-	if !msg.Response {
-		events := make([]mdnsLogEvent, 0, len(msg.Question))
-		for _, question := range msg.Question {
-			events = append(events, mdnsLogEvent{
-				SourceInterface: sourceInterface,
-				TargetInterface: targetInterface,
-				SrcMAC:          sourceMAC,
-				Kind:            "query",
-				RecordType:      dns.Type(question.Qtype).String(),
-				Name:            dnsName(question.Name),
-				Details:         mdnsQuestionDetails(question, includeDetails),
-			})
+	if sendErr == nil && !skipped {
+		for i, start := 0, 0; i < len(r.ends); i++ {
+			part := r.buf[start:r.ends[i]]
+			b = append(append(b, byte(len(part)>>8), byte(len(part))), part...)
+			start = r.ends[i]
 		}
-		return events
 	}
-
-	events := []mdnsLogEvent{}
-	events = appendMDNSRecordEvents(events, msg.Answer, sourceInterface, targetInterface, sourceMAC, includeDetails)
-	events = appendMDNSRecordEvents(events, msg.Ns, sourceInterface, targetInterface, sourceMAC, includeDetails)
-	events = appendMDNSRecordEvents(events, msg.Extra, sourceInterface, targetInterface, sourceMAC, includeDetails)
-	return events
+	*bp = b
+	j := logJob{
+		ts: time.Now(), srcIf: srcIf, dstIf: dstIf, srcAddr: srcAddr, dstAddr: dstAddr,
+		removedAAAA: info.removedAAAA, updatedNSEC: info.updatedNSEC,
+		sendErr: sendErr, debug: debug, rxLen: rxLen, buf: bp,
+	}
+	for {
+		select {
+		case l.jobs <- j:
+			return
+		default:
+			select {
+			case old := <-l.jobs:
+				l.recycle(old.buf)
+				l.dropped.Add(1)
+			default:
+			}
+		}
+	}
 }
 
-func appendMDNSRecordEvents(events []mdnsLogEvent, records []dns.RR, sourceInterface, targetInterface string, sourceMAC string, includeDetails bool) []mdnsLogEvent {
-	for _, record := range records {
-		header := record.Header()
-		value, ok := dnsRecordValue(record)
-		if !ok {
-			continue
-		}
-
-		kind := "response"
-		if header.Ttl == 0 {
-			kind = "goodbye"
-		}
-
-		events = append(events, mdnsLogEvent{
-			SourceInterface: sourceInterface,
-			TargetInterface: targetInterface,
-			SrcMAC:          sourceMAC,
-			Kind:            kind,
-			RecordType:      dns.Type(header.Rrtype).String(),
-			Name:            dnsName(header.Name),
-			Value:           value,
-			Details:         mdnsRecordDetails(header, includeDetails),
-		})
+func formatLogJob(out *bytes.Buffer, j logJob) {
+	ts := j.ts.Format(logTimeFmt)
+	srcStr := formatAddrPort(j.srcAddr)
+	dstStr := ""
+	if j.debug {
+		dstStr = formatAddrPort(j.dstAddr)
 	}
-	return events
+	data := *j.buf
+	if j.debug && j.rxLen > 0 {
+		formatDNS(out, ts, fmt.Sprintf("%s rx (%s -> %s)", j.srcIf, srcStr, dstStr), true, data[:j.rxLen])
+	}
+	path := fmt.Sprintf("%s (%s) -> %s", j.srcIf, srcStr, j.dstIf)
+	if dstStr != "" {
+		path = fmt.Sprintf("%s (%s) -> %s (%s)", j.srcIf, srcStr, j.dstIf, dstStr)
+	}
+	if j.sendErr != nil {
+		fmt.Fprintf(out, "%s    %s    mDNS forwarding error: %v\n", ts, path, j.sendErr)
+		return
+	}
+	if j.debug && (j.removedAAAA > 0 || j.updatedNSEC > 0) {
+		fmt.Fprintf(out, "%s    %s    rewrite removed_aaaa=%d updated_nsec=%d\n", ts, path, j.removedAAAA, j.updatedNSEC)
+	}
+	for off := j.rxLen; off+2 <= len(data); {
+		n := int(u16(data[off:]))
+		if off += 2; off+n > len(data) {
+			break
+		}
+		formatDNS(out, ts, path, j.debug, data[off:off+n])
+		off += n
+	}
 }
 
-func mdnsQuestionDetails(question dns.Question, includeDetails bool) string {
-	if !includeDetails {
-		return ""
+func formatDNS(out *bytes.Buffer, ts, path string, debug bool, msg []byte) {
+	if len(msg) < 12 {
+		return
 	}
-
-	responseMode := "QM"
-	if dnsClassHasFlagBit(question.Qclass) {
-		responseMode = "QU"
+	off, qd, isResp := 12, int(u16(msg[4:])), msg[2]&0x80 != 0
+	for range qd {
+		name, next, ok := formatWireName(msg, off, len(msg))
+		if !ok || next+4 > len(msg) {
+			return
+		}
+		if !isResp {
+			qtype, qclass := u16(msg[next:]), u16(msg[next+2:])
+			fmt.Fprintf(out, "%s    %s    query %s %s", ts, path, dnsLabel(dnsTypes, qtype, "TYPE"), name)
+			if debug {
+				mode := "QM"
+				if qclass&mdnsClassFlagBit != 0 {
+					mode = "QU"
+				}
+				fmt.Fprintf(out, " q=%s class=%s", mode, dnsLabel(dnsClasses, qclass&^mdnsClassFlagBit, "CLASS"))
+			}
+			out.WriteByte('\n')
+		}
+		off = next + 4
 	}
-	return fmt.Sprintf("q=%s class=%s", responseMode, dnsClassName(question.Qclass))
+	if !isResp {
+		return
+	}
+	for range int(u16(msg[6:])) + int(u16(msg[8:])) + int(u16(msg[10:])) {
+		name, next, ok := formatWireName(msg, off, len(msg))
+		if !ok || next+10 > len(msg) {
+			return
+		}
+		rrType, rrClass := u16(msg[next:]), u16(msg[next+2:])
+		ttl := uint32(u16(msg[next+4:]))<<16 | uint32(u16(msg[next+6:]))
+		rdata, end := next+10, next+10+int(u16(msg[next+8:]))
+		if end > len(msg) {
+			return
+		}
+		off = end
+		if val, ok := formatRRValue(msg, rrType, rdata, end); ok {
+			kind := "response"
+			if ttl == 0 {
+				kind = "goodbye"
+			}
+			fmt.Fprintf(out, "%s    %s    %s %s %s -> %s", ts, path, kind, dnsLabel(dnsTypes, rrType, "TYPE"), name, val)
+			if debug {
+				fmt.Fprintf(out, " ttl=%d cache_flush=%t class=%s", ttl, rrClass&mdnsClassFlagBit != 0, dnsLabel(dnsClasses, rrClass&^mdnsClassFlagBit, "CLASS"))
+			}
+			out.WriteByte('\n')
+		}
+	}
 }
 
-func mdnsRecordDetails(record *dns.RR_Header, includeDetails bool) string {
-	if !includeDetails {
-		return ""
-	}
-	return fmt.Sprintf("ttl=%d cache_flush=%t class=%s", record.Ttl, dnsClassHasFlagBit(record.Class), dnsClassName(record.Class))
-}
-
-func dnsRecordValue(record dns.RR) (string, bool) {
-	switch r := record.(type) {
-	case *dns.A:
-		if len(r.A) > 0 {
-			return r.A.String(), true
+func formatRRValue(msg []byte, rrType uint16, rdata, end int) (string, bool) {
+	switch rrType {
+	case dnsTypeA:
+		if end-rdata == 4 {
+			return netip.AddrFrom4([4]byte(msg[rdata:end])).String(), true
 		}
-	case *dns.AAAA:
-		if len(r.AAAA) > 0 {
-			return r.AAAA.String(), true
+	case dnsTypeAAAA:
+		if end-rdata == 16 {
+			return netip.AddrFrom16([16]byte(msg[rdata:end])).String(), true
 		}
-	case *dns.PTR:
-		return dnsName(r.Ptr), true
-	case *dns.SRV:
-		return fmt.Sprintf("%s:%d", dnsName(r.Target), r.Port), true
-	case *dns.TXT:
-		return summarizeTXT(r.Txt), true
+	case dnsTypePTR:
+		name, _, ok := formatWireName(msg, rdata, end)
+		return name, ok
+	case dnsTypeSRV:
+		if end-rdata >= 7 {
+			if target, _, ok := formatWireName(msg, rdata+6, end); ok {
+				return fmt.Sprintf("%s:%d", target, u16(msg[rdata+4:])), true
+			}
+		}
+	case dnsTypeTXT:
+		var keys []string
+		for pos := rdata; pos < end; {
+			l := int(msg[pos])
+			if pos+1+l > end {
+				break
+			}
+			k := msg[pos+1 : pos+1+l]
+			if i := bytes.IndexByte(k, '='); i >= 0 {
+				k = k[:i]
+			}
+			if len(k) > 0 {
+				var kb strings.Builder
+				writeSanitized(&kb, k)
+				keys = append(keys, kb.String())
+			}
+			pos += 1 + l
+		}
+		if len(keys) == 0 {
+			return "keys=0", true
+		}
+		slices.Sort(keys)
+		return "keys=" + strings.Join(keys, ","), true
 	}
 	return "", false
 }
 
-func dnsClassName(class uint16) string {
-	return dns.Class(class &^ mdnsClassFlagBit).String()
+func formatAddrPort(ap netip.AddrPort) string {
+	addr := ap.Addr().Unmap().WithZone("")
+	if ap.Port() == mdnsPort {
+		return addr.String()
+	}
+	return netip.AddrPortFrom(addr, ap.Port()).String()
 }
 
-func dnsClassHasFlagBit(class uint16) bool {
-	return class&mdnsClassFlagBit != 0
-}
-
-func dnsName(name string) string {
-	if name == "" || name == "." {
-		return "."
-	}
-	if !strings.Contains(name, "\\") {
-		return strings.TrimSuffix(name, ".")
-	}
-	// DNS 文本会转义空格和非 ASCII 字节；日志显示原始设备名。
-	var wire [255]byte
-	n, err := dns.PackDomainName(name, wire[:], 0, nil, false)
-	if err != nil {
-		return name
-	}
-	var labels []string
-	for i := 0; i < n && wire[i] != 0; {
-		size := int(wire[i])
-		labels = append(labels, string(wire[i+1:i+1+size]))
-		i += 1 + size
-	}
-	return strings.Join(labels, ".")
-}
-
-func summarizeTXT(txts []string) string {
-	if len(txts) == 0 {
-		return "keys=0"
-	}
-
-	keys := make([]string, 0, len(txts))
-	for _, key := range txts {
-		if idx := strings.IndexByte(key, '='); idx >= 0 {
-			key = key[:idx]
+func formatWireName(msg []byte, off, limit int) (string, int, bool) {
+	end, cur, curLim, jumps := -1, off, limit, 0
+	var b strings.Builder
+	for cur < curLim {
+		c := msg[cur]
+		if c == 0 {
+			if end < 0 {
+				end = cur + 1
+			}
+			if b.Len() == 0 {
+				return ".", end, true
+			}
+			return b.String(), end, true
 		}
-		if key != "" {
-			keys = append(keys, key)
+		if c&0xc0 == 0 {
+			l := int(c)
+			if cur+1+l > curLim {
+				return "", 0, false
+			}
+			if b.Len() > 0 {
+				b.WriteByte('.')
+			}
+			writeSanitized(&b, msg[cur+1:cur+1+l])
+			cur += 1 + l
+			continue
 		}
+		if c&0xc0 != 0xc0 || cur+2 > curLim || jumps >= 128 {
+			return "", 0, false
+		}
+		if end < 0 {
+			end = cur + 2
+		}
+		ptr := int(c&0x3f)<<8 | int(msg[cur+1])
+		if ptr < 12 || ptr >= len(msg) {
+			return "", 0, false
+		}
+		jumps++
+		cur, curLim = ptr, len(msg)
 	}
-	if len(keys) == 0 {
-		return "keys=0"
-	}
-	sort.Strings(keys)
-	return "keys=" + strings.Join(keys, ",")
+	return "", 0, false
 }
 
-func hardwareAddrString(addr *net.HardwareAddr) string {
-	if addr == nil {
-		return ""
+func writeSanitized(b *strings.Builder, s []byte) {
+	for _, c := range s {
+		if c < 0x20 || c == 0x7f {
+			fmt.Fprintf(b, `\x%02x`, c)
+		} else {
+			b.WriteByte(c)
+		}
 	}
-	return addr.String()
+}
+
+func dnsLabel(table map[uint16]string, v uint16, prefix string) string {
+	if s, ok := table[v]; ok {
+		return s
+	}
+	return fmt.Sprintf("%s%d", prefix, v)
 }
