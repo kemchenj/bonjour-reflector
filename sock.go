@@ -5,24 +5,22 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
 
 type ifaceState struct {
-	name    string
-	index   int
-	mtu     int
-	ipv6Dst netip.AddrPort
-	ipv6OOB []byte
+	name  string
+	index int
+	mtu   int
 }
 
 type localIPSnapshot struct {
 	addrs   map[netip.Addr]struct{}
 	ipv4    [2][4]byte
 	hasIPv4 [2]bool
-	ipv4OOB [2][]byte
 }
 
 type mdnsEndpoints struct {
@@ -41,11 +39,9 @@ func newEndpoints(names [2]string) (*mdnsEndpoints, error) {
 			return nil, fmt.Errorf("interface %s has invalid MTU %d", name, ifi.MTU)
 		}
 		ep.ifs[i] = ifaceState{
-			name:    ifi.Name,
-			index:   ifi.Index,
-			mtu:     ifi.MTU,
-			ipv6Dst: netip.AddrPortFrom(netip.AddrFrom16(mdnsIPv6).WithZone(ifi.Name), mdnsPort),
-			ipv6OOB: buildIPv6PktInfoOOB(ifi.Index),
+			name:  ifi.Name,
+			index: ifi.Index,
+			mtu:   ifi.MTU,
 		}
 	}
 	if err := ep.refresh(); err != nil {
@@ -84,11 +80,10 @@ func (ep *mdnsEndpoints) refresh() error {
 			if addr.Is4() && !snap.hasIPv4[i] {
 				snap.ipv4[i] = addr.As4()
 				snap.hasIPv4[i] = true
-				snap.ipv4OOB[i] = buildIPv4PktInfoOOB(ep.ifs[i].index, snap.ipv4[i])
 			}
 		}
 		if !snap.hasIPv4[i] && prev != nil && prev.hasIPv4[i] {
-			snap.ipv4[i], snap.hasIPv4[i], snap.ipv4OOB[i] = prev.ipv4[i], true, prev.ipv4OOB[i]
+			snap.ipv4[i], snap.hasIPv4[i] = prev.ipv4[i], true
 		}
 	}
 	ep.local.Store(snap)
@@ -111,13 +106,73 @@ func (ep *mdnsEndpoints) peerFor(inIfIndex int) (srcIdx, dstIdx int, ok bool) {
 	}
 }
 
-func openIPv4MDNS(ctx context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) {
-	lc := net.ListenConfig{
+func openBoundUDP(domain int, sa syscall.Sockaddr, name string, preBind, postBind func(fd int) error) (*net.UDPConn, error) {
+	fd, err := syscall.Socket(domain, syscall.SOCK_DGRAM, syscall.IPPROTO_UDP)
+	if err != nil {
+		return nil, err
+	}
+	syscall.CloseOnExec(fd)
+	if err := setReuseAddrPort(fd); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if err := preBind(fd); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if err := syscall.Bind(fd, sa); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if err := postBind(fd); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	pc, err := net.FilePacketConn(f)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+// openIPv4MDNSRx binds directly to 224.0.0.251:5353 (bypassing Go's net.ListenConfig
+// multicast wildcard rewrite) so unicast :5353 packets and subnet broadcasts are never
+// delivered to this socket.
+func openIPv4MDNSRx(_ context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) {
+	snap := ep.local.Load()
+	return openBoundUDP(
+		syscall.AF_INET,
+		&syscall.SockaddrInet4{Port: mdnsPort, Addr: mdnsIPv4},
+		"mdns-rx4",
+		setIPv4RxOpts,
+		func(fd int) error {
+			for i := range 2 {
+				if err := joinIPv4Multicast(fd, ep.ifs[i].index, snap.ipv4[i]); err != nil {
+					return fmt.Errorf("join 224.0.0.251 on %s: %w", ep.ifs[i].name, err)
+				}
+			}
+			return nil
+		},
+	)
+}
+
+// dialIPv4MDNSTx opens a connected UDP socket bound to :5353 and connected to
+// 224.0.0.251:5353 on a single outgoing interface. Because its remote peer is a
+// multicast address, no incoming unicast packet can ever match it.
+func dialIPv4MDNSTx(ctx context.Context, ifIndex int, ifIP [4]byte) (*net.UDPConn, error) {
+	d := net.Dialer{
+		LocalAddr: &net.UDPAddr{IP: net.IPv4zero, Port: mdnsPort},
 		Control: func(_, _ string, c syscall.RawConn) error {
 			var optErr error
 			if err := c.Control(func(fd uintptr) {
 				if optErr = setReuseAddrPort(int(fd)); optErr == nil {
-					optErr = setIPv4MulticastOpts(int(fd))
+					optErr = setIPv4TxOpts(int(fd), ifIndex, ifIP)
 				}
 			}); err != nil {
 				return err
@@ -125,38 +180,42 @@ func openIPv4MDNS(ctx context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) 
 			return optErr
 		},
 	}
-	pc, err := lc.ListenPacket(ctx, "udp4", fmt.Sprintf("0.0.0.0:%d", mdnsPort))
+	c, err := d.DialContext(ctx, "udp4", fmt.Sprintf("224.0.0.251:%d", mdnsPort))
 	if err != nil {
 		return nil, err
 	}
-	conn := pc.(*net.UDPConn)
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	snap := ep.local.Load()
-	var joinErr error
-	if err := raw.Control(func(fd uintptr) {
-		for i := range 2 {
-			if err := joinIPv4Multicast(int(fd), ep.ifs[i].index, snap.ipv4[i]); err != nil {
-				joinErr = fmt.Errorf("join 224.0.0.251 on %s: %w", ep.ifs[i].name, err)
-				return
-			}
-		}
-	}); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if joinErr != nil {
-		conn.Close()
-		return nil, joinErr
-	}
-	return conn, nil
+	return c.(*net.UDPConn), nil
 }
 
-func openIPv6MDNS(ctx context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) {
-	lc := net.ListenConfig{
+func openIPv6MDNSRx(_ context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) {
+	return openBoundUDP(
+		syscall.AF_INET6,
+		ipv6RxSockaddr(),
+		"mdns-rx6",
+		func(fd int) error {
+			if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1); err != nil {
+				return fmt.Errorf("IPV6_V6ONLY: %w", err)
+			}
+			if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, ipv6RecvPktInfo, 1); err != nil {
+				return fmt.Errorf("IPV6_RECVPKTINFO: %w", err)
+			}
+			return nil
+		},
+		func(fd int) error {
+			for i := range 2 {
+				mreq := &syscall.IPv6Mreq{Multiaddr: mdnsIPv6, Interface: uint32(ep.ifs[i].index)}
+				if err := syscall.SetsockoptIPv6Mreq(fd, syscall.IPPROTO_IPV6, syscall.IPV6_JOIN_GROUP, mreq); err != nil {
+					return fmt.Errorf("join ff02::fb on %s: %w", ep.ifs[i].name, err)
+				}
+			}
+			return nil
+		},
+	)
+}
+
+func dialIPv6MDNSTx(ctx context.Context, ifIndex int, ifName string) (*net.UDPConn, error) {
+	d := net.Dialer{
+		LocalAddr: &net.UDPAddr{IP: net.IPv6unspecified, Port: mdnsPort},
 		Control: func(_, _ string, c syscall.RawConn) error {
 			var optErr error
 			if err := c.Control(func(fd uintptr) {
@@ -166,47 +225,24 @@ func openIPv6MDNS(ctx context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) 
 				if optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1); optErr != nil {
 					return
 				}
-				if optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6RecvPktInfo, 1); optErr != nil {
-					return
-				}
 				if optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS, 255); optErr != nil {
 					return
 				}
-				optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_LOOP, 0)
+				if optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_LOOP, 0); optErr != nil {
+					return
+				}
+				optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, ifIndex)
 			}); err != nil {
 				return err
 			}
 			return optErr
 		},
 	}
-	pc, err := lc.ListenPacket(ctx, "udp6", fmt.Sprintf("[::]:%d", mdnsPort))
+	c, err := d.DialContext(ctx, "udp6", fmt.Sprintf("[ff02::fb%%%s]:%d", ifName, mdnsPort))
 	if err != nil {
 		return nil, err
 	}
-	conn := pc.(*net.UDPConn)
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	var joinErr error
-	if err := raw.Control(func(fd uintptr) {
-		for i := range 2 {
-			mreq := &syscall.IPv6Mreq{Multiaddr: mdnsIPv6, Interface: uint32(ep.ifs[i].index)}
-			if err := syscall.SetsockoptIPv6Mreq(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_JOIN_GROUP, mreq); err != nil {
-				joinErr = fmt.Errorf("join ff02::fb on %s: %w", ep.ifs[i].name, err)
-				return
-			}
-		}
-	}); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if joinErr != nil {
-		conn.Close()
-		return nil, joinErr
-	}
-	return conn, nil
+	return c.(*net.UDPConn), nil
 }
 
 func setReuseAddrPort(fd int) error {
@@ -217,31 +253,6 @@ func setReuseAddrPort(fd int) error {
 		return fmt.Errorf("SO_REUSEPORT: %w", err)
 	}
 	return nil
-}
-
-func buildIPv4PktInfoOOB(ifIndex int, specDst [4]byte) []byte {
-	const dataLen = int(unsafe.Sizeof(syscall.Inet4Pktinfo{}))
-	b := make([]byte, syscall.CmsgSpace(dataLen))
-	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
-	h.Level = syscall.IPPROTO_IP
-	h.Type = syscall.IP_PKTINFO
-	h.SetLen(syscall.CmsgLen(dataLen))
-	pi := (*syscall.Inet4Pktinfo)(unsafe.Pointer(&b[syscall.CmsgLen(0)]))
-	*(*uint32)(unsafe.Pointer(&pi.Ifindex)) = uint32(ifIndex)
-	pi.Spec_dst = specDst
-	return b
-}
-
-func buildIPv6PktInfoOOB(ifIndex int) []byte {
-	const dataLen = int(unsafe.Sizeof(syscall.Inet6Pktinfo{}))
-	b := make([]byte, syscall.CmsgSpace(dataLen))
-	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
-	h.Level = syscall.IPPROTO_IPV6
-	h.Type = ipv6PktInfo
-	h.SetLen(syscall.CmsgLen(dataLen))
-	pi := (*syscall.Inet6Pktinfo)(unsafe.Pointer(&b[syscall.CmsgLen(0)]))
-	pi.Ifindex = uint32(ifIndex)
-	return b
 }
 
 // parseIPv4PktInfo extracts (ifIndex, dstIP) from recvmsg ancillary data with zero allocations.

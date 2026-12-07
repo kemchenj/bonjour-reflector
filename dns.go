@@ -263,6 +263,13 @@ func (r *dnsReflector) reflect(out datagramWriter, msg []byte, info dnsInfo, max
 	return false, r.packAndWrite(out, msg, info, maxDNSLen)
 }
 
+func (r *dnsReflector) bumpGen() {
+	if r.gen++; r.gen == 0 {
+		clear(r.srcMap[:])
+		r.gen = 1
+	}
+}
+
 func (r *dnsReflector) startPart(src []byte, isResp bool) int {
 	base := len(r.buf)
 	r.buf = append(r.buf, src[:12]...)
@@ -270,11 +277,50 @@ func (r *dnsReflector) startPart(src []byte, isResp bool) int {
 	if isResp {
 		r.buf[base+2] &^= 0x02
 	}
-	if r.gen++; r.gen == 0 {
-		clear(r.srcMap[:])
-		r.gen = 1
-	}
+	r.bumpGen()
 	return base
+}
+
+func uncompressedNameLen(msg []byte, off int) int {
+	n := 0
+	for {
+		b := msg[off]
+		if b == 0 {
+			return n + 1
+		}
+		if b&0xc0 == 0xc0 {
+			off = int(b&0x3f)<<8 | int(msg[off+1])
+			continue
+		}
+		l := int(b) + 1
+		n += l
+		off += l
+	}
+}
+
+func sectionUpperBound(src []byte, info dnsInfo, sec int) int {
+	total, pos := 0, info.secOff[sec]
+	for range int(u16(src[4+2*sec:])) {
+		next := inlineNameEnd(src, pos)
+		rrType, rdata := u16(src[next:]), next+10
+		rrEnd := rdata + int(u16(src[next+8:]))
+		if rrType != dnsTypeAAAA {
+			rdLen := rrEnd - rdata
+			if rrType == dnsTypeNSEC {
+				bmOff := inlineNameEnd(src, rdata)
+				rdLen = uncompressedNameLen(src, rdata) + (rrEnd - bmOff)
+			} else if prefix, names, tail := rrNameLayout(rrType); names > 0 {
+				rdLen, p := prefix+tail, rdata+prefix
+				for range names {
+					rdLen += uncompressedNameLen(src, p)
+					p = inlineNameEnd(src, p)
+				}
+			}
+			total += uncompressedNameLen(src, pos) + 10 + rdLen
+		}
+		pos = rrEnd
+	}
+	return total
 }
 
 func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo, maxDNSLen int) error {
@@ -312,16 +358,52 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 	}
 
 	if !info.isResp && (u16(src[6:]) > 0 || u16(src[8:]) > 0 || u16(src[10:]) > 0) {
-		// RFC 6762 §7.2: keep questions, probe authority, and extra in the first query packet.
-		for _, sec := range [3]int{0, 2, 3} {
-			_ = packSec(sec, false, false)
-		}
-		if len(r.buf)-base > maxDNSLen {
+		// RFC 6762 §7.2: keep questions, probe authority, and extra in the first query packet
+		// while preserving DNS wire section order [QD][AN][NS][AR].
+		_ = packSec(0, false, false)
+		tailBudget := sectionUpperBound(src, info, 2) + sectionUpperBound(src, info, 3)
+		if len(r.buf)-base+tailBudget > maxDNSLen {
 			return fmt.Errorf("split %d-byte DNS payload (limit %d): DNS questions and query metadata exceed %d-byte budget", len(src), maxDNSLen, maxDNSLen)
 		}
-		if err := packSec(1, true, true); err != nil {
-			return err
+		tailWritten := false
+		emitTail := func() {
+			if !tailWritten {
+				_ = packSec(2, false, false)
+				_ = packSec(3, false, false)
+				tailWritten = true
+			}
 		}
+		pos := info.secOff[1]
+		for range int(u16(src[6:])) {
+			saved := len(r.buf)
+			limit := maxDNSLen
+			if !tailWritten {
+				limit = maxDNSLen - tailBudget
+			}
+			next, wrote := r.emitItem(base, src, 1, pos, true)
+			if len(r.buf)-base > limit {
+				if tailWritten && saved == base+12 {
+					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
+				}
+				r.buf = r.buf[:saved]
+				if !tailWritten {
+					r.bumpGen()
+					emitTail()
+				}
+				r.buf[base+2] |= 0x02
+				r.ends = append(r.ends, len(r.buf))
+				base = r.startPart(src, false)
+				next, wrote = r.emitItem(base, src, 1, pos, true)
+				if len(r.buf)-base > maxDNSLen {
+					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
+				}
+			}
+			if wrote {
+				putU16(r.buf[base+6:], u16(r.buf[base+6:])+1)
+			}
+			pos = next
+		}
+		emitTail()
 	} else {
 		for sec := range 4 {
 			if err := packSec(sec, true, false); err != nil {

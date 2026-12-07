@@ -334,6 +334,100 @@ func TestReflectOversizedSplitResponseAndQuery(t *testing.T) {
 	}
 }
 
+func TestReflectQueryWithKnownAnswersAndAdditionalOrder(t *testing.T) {
+	// Helper that reads every RR type in each section in strict wire order [QD][AN][NS][AR].
+	sectionTypes := func(t *testing.T, msg []byte) (anTypes, nsTypes, arTypes []uint16) {
+		t.Helper()
+		info, ok := scanDNS(msg)
+		if !ok {
+			t.Fatalf("scanDNS failed on output packet (%d bytes)", len(msg))
+		}
+		collect := func(sec int) []uint16 {
+			var out []uint16
+			pos := info.secOff[sec]
+			for range int(u16(msg[4+2*sec:])) {
+				next := inlineNameEnd(msg, pos)
+				out = append(out, u16(msg[next:]))
+				pos = next + 10 + int(u16(msg[next+8:]))
+			}
+			return out
+		}
+		return collect(1), collect(2), collect(3)
+	}
+
+	// Case 1: Single-packet query with QD(QU) + AN(PTR + AAAA) + NS(A) + AR(OPT).
+	q1 := newTestDNS(false, 0)
+	q1.addQuestion(dnsTypePTR, 1|mdnsClassFlagBit, "_airplay", "_tcp", "local")
+	q1.addPTR(1, []string{"_airplay", "_tcp", "local"}, 4500, "Office", "_airplay", "_tcp", "local")
+	q1.addAAAA(1, []string{"Office", "local"}, 4500, net.ParseIP("fe80::1"))
+	q1.addA(2, []string{"probe", "local"}, 120, [4]byte{192, 168, 6, 77})
+	q1.addRR(3, dnsTypeOPT, 1440, 0, nil, func() {})
+
+	info1, ok := scanDNS(q1.buf)
+	if !ok || !info1.hasQU || info1.removedAAAA != 1 {
+		t.Fatalf("scanDNS q1 = %+v, ok=%v", info1, ok)
+	}
+	var r dnsReflector
+	var w captureDatagrams
+	if skipped, err := r.reflect(&w, q1.buf, info1, 1472); err != nil || skipped || len(w.msgs) != 1 {
+		t.Fatalf("reflect q1 failed: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+	an, ns, ar := sectionTypes(t, w.msgs[0])
+	if len(an) != 1 || an[0] != dnsTypePTR || len(ns) != 1 || ns[0] != dnsTypeA || len(ar) != 1 || ar[0] != dnsTypeOPT {
+		t.Fatalf("wire section order corrupted: AN=%v NS=%v AR=%v", an, ns, ar)
+	}
+	if pi, _ := scanDNS(w.msgs[0]); pi.hasQU {
+		t.Fatal("expected QU cleared on reflected query")
+	}
+
+	// Case 2: Oversized KA query with QD(QU) + 20 AN PTRs + NS(A) + AR(OPT) splits with [QD][AN_1][NS][AR] in part 0.
+	q2 := newTestDNS(false, 0)
+	q2.addQuestion(dnsTypePTR, 1|mdnsClassFlagBit, "_airplay", "_tcp", "local")
+	for i := range 20 {
+		q2.addPTR(1, []string{"_airplay", "_tcp", "local"}, 4500, "DeviceName-"+string(rune('A'+i)), "_airplay", "_tcp", "local")
+	}
+	q2.addA(2, []string{"probe", "local"}, 120, [4]byte{192, 168, 6, 77})
+	q2.addRR(3, dnsTypeOPT, 1440, 0, nil, func() {})
+
+	info2, ok := scanDNS(q2.buf)
+	if !ok {
+		t.Fatal("scanDNS q2 failed")
+	}
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, q2.buf, info2, 350); err != nil || skipped || len(w.msgs) < 2 {
+		t.Fatalf("reflect q2 failed: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+	totalAN := 0
+	for i, part := range w.msgs {
+		if len(part) > 350 {
+			t.Fatalf("q2 part %d len=%d > 350", i, len(part))
+		}
+		pan, pns, par := sectionTypes(t, part)
+		totalAN += len(pan)
+		for _, typ := range pan {
+			if typ != dnsTypePTR {
+				t.Fatalf("q2 part %d unexpected AN type %d", i, typ)
+			}
+		}
+		if i == 0 {
+			if u16(part[4:]) != 1 || len(pns) != 1 || pns[0] != dnsTypeA || len(par) != 1 || par[0] != dnsTypeOPT {
+				t.Fatalf("q2 part 0 sections wrong: QD=%d NS=%v AR=%v", u16(part[4:]), pns, par)
+			}
+		} else {
+			if u16(part[4:]) != 0 || len(pns) != 0 || len(par) != 0 {
+				t.Fatalf("q2 part %d continuation must only have AN: QD=%d NS=%v AR=%v", i, u16(part[4:]), pns, par)
+			}
+		}
+		wantTC := i < len(w.msgs)-1
+		if (part[2]&0x02 != 0) != wantTC {
+			t.Fatalf("q2 part %d TC=%v want %v", i, part[2]&0x02 != 0, wantTC)
+		}
+	}
+	if totalAN != 20 {
+		t.Fatalf("q2 total AN=%d, want 20", totalAN)
+	}
+}
+
 func FuzzScanAndReflectDNS(f *testing.F) {
 	f.Add(makeStandardResponse(true, 0))
 	f.Add(makeStandardResponse(true, 3))
