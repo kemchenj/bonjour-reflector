@@ -1,139 +1,252 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"net/netip"
 	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
-
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/pcap"
-	"github.com/rs/zerolog/diode"
 )
 
-type mdnsInterface struct {
-	name        string
-	handle      *pcap.Handle
-	mac         net.HardwareAddr
-	maxFrameLen int
-}
-
-const mdnsTrafficFilter = "udp dst port 5353 and (ip dst host 224.0.0.251 or ip6 dst host ff02::fb)"
-
-func buildMDNSBPFFilter(mac net.HardwareAddr) string {
-	return fmt.Sprintf("not (ether src %s) and %s", mac, mdnsTrafficFilter)
+func parseInterfaceArgs(args []string) ([2]string, error) {
+	if len(args) != 2 {
+		return [2]string{}, fmt.Errorf("expected two distinct interface names (e.g. en0 vlan0)")
+	}
+	a, b := strings.TrimSpace(args[0]), strings.TrimSpace(args[1])
+	if a == "" || b == "" || a == b {
+		return [2]string{}, fmt.Errorf("interfaces must be two distinct, nonempty names")
+	}
+	return [2]string{a, b}, nil
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds | log.Lmsgprefix)
 	log.SetPrefix("   ")
-	configPath := flag.String("config", "", "Config file in TOML format")
 	debug := flag.Bool("debug", false, "Enable pprof server on /debug/pprof/")
-	mdnsDebug := flag.Bool("mdns-debug", false, "Include received mDNS records, source MACs and DNS details in live logs")
+	mdnsDebug := flag.Bool("mdns-debug", false, "Include received mDNS records, multicast destinations and DNS details in live logs")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [-debug] [-mdns-debug] <ifaceA> <ifaceB>\n", os.Args[0])
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
-	names, err := readConfig(*configPath)
+	names, err := parseInterfaceArgs(flag.Args())
 	if err != nil {
-		log.Fatalf("Could not read configuration %q: %v", *configPath, err)
+		log.Fatalf("Invalid arguments: %v", err)
 	}
-
-	// Start debug server
 	if *debug {
-		go debugServer(6060)
+		go func() { log.Fatalf("pprof server failed: %v", http.ListenAndServe("localhost:6060", nil)) }()
 	}
 
-	a := openInterface(names[0], *mdnsDebug)
-	b := openInterface(names[1], *mdnsDebug)
-	log.Printf("reflecting mDNS: %s <-> %s", a.name, b.name)
-	writer := diode.NewWriter(os.Stderr, 1024, 0, func(missed int) {
-		log.Printf("Dropped %d mDNS log lines", missed)
-	})
-	forwardLog := log.New(writer, log.Prefix(), log.Flags())
-	go forward(a, b, *mdnsDebug, forwardLog)
-	forward(b, a, *mdnsDebug, forwardLog)
-}
-
-func debugServer(port int) {
-	err := http.ListenAndServe(fmt.Sprintf("localhost:%d", port), nil)
-	if err != nil {
-		log.Fatalf("The application was started with -debug flag but could not listen on port %v: \n %s", port, err)
-	}
-}
-
-func openMDNSCapture(device string) (*pcap.Handle, error) {
-	capture, err := pcap.NewInactiveHandle(device)
-	if err != nil {
-		return nil, err
-	}
-	defer capture.CleanUp()
-
-	if err := capture.SetSnapLen(65536); err != nil {
-		return nil, err
-	}
-	if err := capture.SetPromisc(true); err != nil {
-		return nil, err
-	}
-	if err := capture.SetTimeout(time.Second); err != nil {
-		return nil, err
-	}
-	// 低流量时也立即交付 mDNS 查询和响应，不等待抓包缓冲。
-	if err := capture.SetImmediateMode(true); err != nil {
-		return nil, fmt.Errorf("enable immediate mode: %w", err)
-	}
-	return capture.Activate()
-}
-
-func openInterface(name string, debug bool) mdnsInterface {
-	intf, err := net.InterfaceByName(name)
+	ep, err := newEndpoints(names)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if len(intf.HardwareAddr) != 6 {
-		log.Fatalf("Interface %s must have an Ethernet MAC address", name)
-	}
-	handle, err := openMDNSCapture(name)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	conn4, err := openIPv4MDNS(ctx, ep)
 	if err != nil {
-		log.Fatalf("Could not open capture on %s: %v", name, err)
+		log.Fatalf("Could not open IPv4 mDNS socket: %v", err)
 	}
-	filter := buildMDNSBPFFilter(intf.HardwareAddr)
-	if err := handle.SetBPFFilter(filter); err != nil {
-		log.Fatalf("Could not apply filter on %s: %v", name, err)
+	conn6, err6 := openIPv6MDNS(ctx, ep)
+	if err6 != nil {
+		log.Printf("IPv6 mDNS disabled: %v", err6)
 	}
-	if debug {
-		log.Printf("mdns debug interface=%s mac=%s filter=%q", name, intf.HardwareAddr, filter)
+
+	if *mdnsDebug {
+		log.Printf("mdns debug ipv4=%v ipv6=%v %s(idx=%d,mtu=%d) <-> %s(idx=%d,mtu=%d)",
+			true, conn6 != nil,
+			ep.ifs[0].name, ep.ifs[0].index, ep.ifs[0].mtu,
+			ep.ifs[1].name, ep.ifs[1].index, ep.ifs[1].mtu)
 	}
-	return mdnsInterface{name: name, handle: handle, mac: intf.HardwareAddr, maxFrameLen: intf.MTU + 14}
+	log.Printf("reflecting mDNS: %s <-> %s", ep.ifs[0].name, ep.ifs[1].name)
+
+	logger := newAsyncLogger(os.Stderr, 1024)
+	go refreshLoop(ctx, ep)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := serveIPv4(ctx, conn4, ep, *mdnsDebug, logger); err != nil {
+			errCh <- err
+			stop()
+		}
+	}()
+	if conn6 != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveIPv6(ctx, conn6, ep, *mdnsDebug, logger); err != nil {
+				errCh <- err
+				stop()
+			}
+		}()
+	}
+
+	<-ctx.Done()
+	conn4.Close()
+	if conn6 != nil {
+		conn6.Close()
+	}
+	wg.Wait()
+	logger.close()
+
+	select {
+	case err := <-errCh:
+		log.Fatal(err)
+	default:
+	}
 }
 
-func forward(src, dst mdnsInterface, debug bool, logger *log.Logger) {
-	source := gopacket.NewPacketSource(src.handle, gopacket.DecodersByLayerName["Ethernet"])
-	source.DecodeOptions.Lazy = true
-	for raw := range source.Packets() {
-		packet, ok := parseBonjourPacket(raw)
+func refreshLoop(ctx context.Context, ep *mdnsEndpoints) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = ep.refresh()
+		}
+	}
+}
+
+type udpSender struct {
+	conn     *net.UDPConn
+	raw      syscall.RawConn
+	isIPv6   bool
+	lastIf   int
+	lastIPv4 [4]byte
+	dstIndex int
+	dstIPv4  [4]byte
+	dstAddr  netip.AddrPort
+	oob      []byte
+}
+
+func (s *udpSender) WriteDatagram(payload []byte) error {
+	if s.lastIf != s.dstIndex || (!s.isIPv6 && s.lastIPv4 != s.dstIPv4) {
+		var optErr error
+		if err := s.raw.Control(func(fd uintptr) {
+			if s.isIPv6 {
+				optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, s.dstIndex)
+			} else {
+				optErr = setIPv4MulticastIf(int(fd), s.dstIndex, s.dstIPv4)
+			}
+		}); err != nil {
+			return err
+		}
+		if optErr != nil {
+			return optErr
+		}
+		s.lastIf, s.lastIPv4 = s.dstIndex, s.dstIPv4
+	}
+	_, _, err := s.conn.WriteMsgUDPAddrPort(payload, s.oob, s.dstAddr)
+	if err != nil {
+		s.lastIf = 0
+	}
+	return err
+}
+
+func serveIPv4(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	dst4 := netip.AddrPortFrom(netip.AddrFrom4(mdnsIPv4), mdnsPort)
+	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
+	var r dnsReflector
+	sender := udpSender{conn: conn, raw: raw, dstAddr: dst4}
+
+	for {
+		n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(rxBuf, oobBuf)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("ipv4 read: %w", err)
+		}
+		if n == 0 || flags&syscall.MSG_TRUNC != 0 {
+			continue
+		}
+		inIf, dstIP, ok := parseIPv4PktInfo(oobBuf[:oobn])
+		if !ok || dstIP != mdnsIPv4 {
+			continue
+		}
+		srcIdx, dstIdx, ok := ep.peerFor(inIf)
+		if !ok || ep.isLocalIP(srcAddr.Addr()) {
+			continue
+		}
+		msg := rxBuf[:n]
+		info, ok := scanDNS(msg)
 		if !ok {
 			continue
 		}
-		sourceMAC := hardwareAddrString(packet.srcMAC)
-		ips := raw.NetworkLayer().NetworkFlow()
-		ports := raw.TransportLayer().TransportFlow()
-		srcAddr := mdnsLogAddr(ips.Src().String(), ports.Src().String())
-		var dstAddr string
-		if debug {
-			dstAddr = mdnsLogAddr(ips.Dst().String(), ports.Dst().String())
+		dstIf := &ep.ifs[dstIdx]
+		snap := ep.local.Load()
+		sender.dstIndex = dstIf.index
+		sender.dstIPv4 = snap.ipv4[dstIdx]
+		sender.oob = snap.ipv4OOB[dstIdx]
+		skipped, sendErr := r.reflect(&sender, msg, info, dstIf.mtu-28)
+		if sendErr != nil {
+			_ = ep.refresh()
 		}
-		logMDNS(logger, debug, packet.dns, src.name, "", sourceMAC, srcAddr, dstAddr)
-		if err := sendBonjourPacket(dst.handle, &packet, dst.mac, dst.maxFrameLen); err != nil {
-			logger.Printf("%s    mDNS forwarding error src_mac=%s: %v", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), sourceMAC, err)
+		logger.logPacket(ep.ifs[srcIdx].name, dstIf.name, srcAddr, dst4, msg, info, &r, debug, skipped, sendErr)
+	}
+}
+
+func serveIPv6(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	dst6Log := netip.AddrPortFrom(netip.AddrFrom16(mdnsIPv6), mdnsPort)
+	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
+	var r dnsReflector
+	sender := udpSender{conn: conn, raw: raw, isIPv6: true}
+
+	for {
+		n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(rxBuf, oobBuf)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("ipv6 read: %w", err)
+		}
+		if n == 0 || flags&syscall.MSG_TRUNC != 0 {
 			continue
 		}
-		if debug && (packet.removedAAAA > 0 || packet.updatedNSEC > 0) {
-			logger.Printf("%s    rewrite removed_aaaa=%d updated_nsec=%d", mdnsLogPath(src.name, dst.name, srcAddr, dstAddr), packet.removedAAAA, packet.updatedNSEC)
+		inIf, dstIP, ok := parseIPv6PktInfo(oobBuf[:oobn])
+		if !ok || dstIP != mdnsIPv6 {
+			continue
 		}
-		logMDNS(logger, debug, packet.dns, src.name, dst.name, sourceMAC, srcAddr, dstAddr)
+		srcIdx, dstIdx, ok := ep.peerFor(inIf)
+		if !ok || ep.isLocalIP(srcAddr.Addr()) {
+			continue
+		}
+		msg := rxBuf[:n]
+		info, ok := scanDNS(msg)
+		if !ok {
+			continue
+		}
+		dstIf := &ep.ifs[dstIdx]
+		sender.dstIndex = dstIf.index
+		sender.dstAddr = dstIf.ipv6Dst
+		sender.oob = dstIf.ipv6OOB
+		skipped, sendErr := r.reflect(&sender, msg, info, dstIf.mtu-48)
+		logger.logPacket(ep.ifs[srcIdx].name, dstIf.name, srcAddr, dst6Log, msg, info, &r, debug, skipped, sendErr)
 	}
-	log.Fatalf("Capture stopped on %s", src.name)
 }
