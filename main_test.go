@@ -66,18 +66,39 @@ func TestEndpointsRoutingAndLocalIP(t *testing.T) {
 	}
 }
 
+func makeIPv4PktInfoOOB(ifIndex int, dst [4]byte) []byte {
+	const dataLen = int(unsafe.Sizeof(syscall.Inet4Pktinfo{}))
+	b := make([]byte, syscall.CmsgSpace(dataLen))
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
+	h.Level = syscall.IPPROTO_IP
+	h.Type = syscall.IP_PKTINFO
+	h.SetLen(syscall.CmsgLen(dataLen))
+	pi := (*syscall.Inet4Pktinfo)(unsafe.Pointer(&b[syscall.CmsgLen(0)]))
+	*(*uint32)(unsafe.Pointer(&pi.Ifindex)) = uint32(ifIndex)
+	pi.Addr = dst
+	return b
+}
+
+func makeIPv6PktInfoOOB(ifIndex int, dst [16]byte) []byte {
+	const dataLen = int(unsafe.Sizeof(syscall.Inet6Pktinfo{}))
+	b := make([]byte, syscall.CmsgSpace(dataLen))
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
+	h.Level = syscall.IPPROTO_IPV6
+	h.Type = ipv6PktInfo
+	h.SetLen(syscall.CmsgLen(dataLen))
+	pi := (*syscall.Inet6Pktinfo)(unsafe.Pointer(&b[syscall.CmsgLen(0)]))
+	pi.Ifindex = uint32(ifIndex)
+	pi.Addr = dst
+	return b
+}
+
 func TestPktInfoOOBRoundTripAndMalformed(t *testing.T) {
-	oob4 := buildIPv4PktInfoOOB(7, [4]byte{192, 168, 1, 2})
-	// Populate pi.Addr (destination IP) as recvmsg does.
-	pi4 := (*syscall.Inet4Pktinfo)(unsafe.Pointer(&oob4[syscall.CmsgLen(0)]))
-	pi4.Addr = mdnsIPv4
+	oob4 := makeIPv4PktInfoOOB(7, mdnsIPv4)
 	if ifIdx, dst, ok := parseIPv4PktInfo(oob4); !ok || ifIdx != 7 || dst != mdnsIPv4 {
 		t.Fatalf("parseIPv4PktInfo = (%d, %v, %v)", ifIdx, dst, ok)
 	}
 
-	oob6 := buildIPv6PktInfoOOB(12)
-	pi6 := (*syscall.Inet6Pktinfo)(unsafe.Pointer(&oob6[syscall.CmsgLen(0)]))
-	pi6.Addr = mdnsIPv6
+	oob6 := makeIPv6PktInfoOOB(12, mdnsIPv6)
 	if ifIdx, dst, ok := parseIPv6PktInfo(oob6); !ok || ifIdx != 12 || dst != mdnsIPv6 {
 		t.Fatalf("parseIPv6PktInfo = (%d, %v, %v)", ifIdx, dst, ok)
 	}

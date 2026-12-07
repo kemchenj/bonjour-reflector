@@ -56,18 +56,31 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn4, err := openIPv4MDNS(ctx, ep)
+	rx4, err := openIPv4MDNSRx(ctx, ep)
 	if err != nil {
 		log.Fatalf("Could not open IPv4 mDNS socket: %v", err)
 	}
-	conn6, err6 := openIPv6MDNS(ctx, ep)
+	tx4, err := openIPv4TxPair(ctx, ep)
+	if err != nil {
+		rx4.Close()
+		log.Fatalf("Could not open IPv4 mDNS TX sockets: %v", err)
+	}
+	rx6, err6 := openIPv6MDNSRx(ctx, ep)
+	var tx6 [2]*net.UDPConn
+	if err6 == nil {
+		tx6, err6 = openIPv6TxPair(ctx, ep)
+		if err6 != nil {
+			rx6.Close()
+			rx6 = nil
+		}
+	}
 	if err6 != nil {
 		log.Printf("IPv6 mDNS disabled: %v", err6)
 	}
 
 	if *mdnsDebug {
 		log.Printf("mdns debug ipv4=%v ipv6=%v %s(idx=%d,mtu=%d) <-> %s(idx=%d,mtu=%d)",
-			true, conn6 != nil,
+			true, rx6 != nil,
 			ep.ifs[0].name, ep.ifs[0].index, ep.ifs[0].mtu,
 			ep.ifs[1].name, ep.ifs[1].index, ep.ifs[1].mtu)
 	}
@@ -81,16 +94,16 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := serveIPv4(ctx, conn4, ep, *mdnsDebug, logger); err != nil {
+		if err := serveIPv4(ctx, rx4, tx4, ep, *mdnsDebug, logger); err != nil {
 			errCh <- err
 			stop()
 		}
 	}()
-	if conn6 != nil {
+	if rx6 != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := serveIPv6(ctx, conn6, ep, *mdnsDebug, logger); err != nil {
+			if err := serveIPv6(ctx, rx6, tx6, ep, *mdnsDebug, logger); err != nil {
 				errCh <- err
 				stop()
 			}
@@ -98,9 +111,9 @@ func main() {
 	}
 
 	<-ctx.Done()
-	conn4.Close()
-	if conn6 != nil {
-		conn6.Close()
+	rx4.Close()
+	if rx6 != nil {
+		rx6.Close()
 	}
 	wg.Wait()
 	logger.close()
@@ -110,6 +123,37 @@ func main() {
 		log.Fatal(err)
 	default:
 	}
+}
+
+func openIPv4TxPair(ctx context.Context, ep *mdnsEndpoints) ([2]*net.UDPConn, error) {
+	var tx [2]*net.UDPConn
+	snap := ep.local.Load()
+	for i := range 2 {
+		c, err := dialIPv4MDNSTx(ctx, ep.ifs[i].index, snap.ipv4[i])
+		if err != nil {
+			for j := range i {
+				tx[j].Close()
+			}
+			return [2]*net.UDPConn{}, fmt.Errorf("%s: %w", ep.ifs[i].name, err)
+		}
+		tx[i] = c
+	}
+	return tx, nil
+}
+
+func openIPv6TxPair(ctx context.Context, ep *mdnsEndpoints) ([2]*net.UDPConn, error) {
+	var tx [2]*net.UDPConn
+	for i := range 2 {
+		c, err := dialIPv6MDNSTx(ctx, ep.ifs[i].index, ep.ifs[i].name)
+		if err != nil {
+			for j := range i {
+				tx[j].Close()
+			}
+			return [2]*net.UDPConn{}, fmt.Errorf("%s: %w", ep.ifs[i].name, err)
+		}
+		tx[i] = c
+	}
+	return tx, nil
 }
 
 func refreshLoop(ctx context.Context, ep *mdnsEndpoints) {
@@ -125,54 +169,76 @@ func refreshLoop(ctx context.Context, ep *mdnsEndpoints) {
 	}
 }
 
-type udpSender struct {
-	conn     *net.UDPConn
-	raw      syscall.RawConn
-	isIPv6   bool
-	lastIf   int
-	lastIPv4 [4]byte
-	dstIndex int
-	dstIPv4  [4]byte
-	dstAddr  netip.AddrPort
-	oob      []byte
+type connWriter struct {
+	ctx    context.Context
+	ep     *mdnsEndpoints
+	isIPv6 bool
+	tx     [2]*net.UDPConn
+	txIPv4 [2][4]byte
+	dstIdx int
 }
 
-func (s *udpSender) WriteDatagram(payload []byte) error {
-	if s.lastIf != s.dstIndex || (!s.isIPv6 && s.lastIPv4 != s.dstIPv4) {
-		var optErr error
-		if err := s.raw.Control(func(fd uintptr) {
-			if s.isIPv6 {
-				optErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, s.dstIndex)
-			} else {
-				optErr = setIPv4MulticastIf(int(fd), s.dstIndex, s.dstIPv4)
-			}
-		}); err != nil {
-			return err
+func (w *connWriter) closeAll() {
+	for i := range 2 {
+		if w.tx[i] != nil {
+			w.tx[i].Close()
+			w.tx[i] = nil
 		}
-		if optErr != nil {
-			return optErr
-		}
-		s.lastIf, s.lastIPv4 = s.dstIndex, s.dstIPv4
 	}
-	_, _, err := s.conn.WriteMsgUDPAddrPort(payload, s.oob, s.dstAddr)
+}
+
+func (w *connWriter) ensureConn() (*net.UDPConn, error) {
+	i := w.dstIdx
+	if !w.isIPv6 {
+		curIP := w.ep.local.Load().ipv4[i]
+		if w.tx[i] != nil && w.txIPv4[i] == curIP {
+			return w.tx[i], nil
+		}
+		if w.tx[i] != nil {
+			w.tx[i].Close()
+			w.tx[i] = nil
+		}
+		c, err := dialIPv4MDNSTx(w.ctx, w.ep.ifs[i].index, curIP)
+		if err != nil {
+			return nil, err
+		}
+		w.tx[i], w.txIPv4[i] = c, curIP
+		return c, nil
+	}
+	if w.tx[i] != nil {
+		return w.tx[i], nil
+	}
+	c, err := dialIPv6MDNSTx(w.ctx, w.ep.ifs[i].index, w.ep.ifs[i].name)
 	if err != nil {
-		s.lastIf = 0
+		return nil, err
 	}
-	return err
+	w.tx[i] = c
+	return c, nil
 }
 
-func serveIPv4(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
-	raw, err := conn.SyscallConn()
+func (w *connWriter) WriteDatagram(payload []byte) error {
+	c, err := w.ensureConn()
 	if err != nil {
 		return err
 	}
+	if _, err = c.Write(payload); err != nil {
+		c.Close()
+		w.tx[w.dstIdx] = nil
+		return err
+	}
+	return nil
+}
+
+func serveIPv4(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
 	dst4 := netip.AddrPortFrom(netip.AddrFrom4(mdnsIPv4), mdnsPort)
 	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
 	var r dnsReflector
-	sender := udpSender{conn: conn, raw: raw, dstAddr: dst4}
+	snap := ep.local.Load()
+	sender := connWriter{ctx: ctx, ep: ep, tx: tx, txIPv4: snap.ipv4}
+	defer sender.closeAll()
 
 	for {
-		n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(rxBuf, oobBuf)
+		n, oobn, flags, srcAddr, err := rx.ReadMsgUDPAddrPort(rxBuf, oobBuf)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -196,10 +262,7 @@ func serveIPv4(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug 
 			continue
 		}
 		dstIf := &ep.ifs[dstIdx]
-		snap := ep.local.Load()
-		sender.dstIndex = dstIf.index
-		sender.dstIPv4 = snap.ipv4[dstIdx]
-		sender.oob = snap.ipv4OOB[dstIdx]
+		sender.dstIdx = dstIdx
 		skipped, sendErr := r.reflect(&sender, msg, info, dstIf.mtu-28)
 		if sendErr != nil {
 			_ = ep.refresh()
@@ -208,18 +271,15 @@ func serveIPv4(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug 
 	}
 }
 
-func serveIPv6(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return err
-	}
+func serveIPv6(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *mdnsEndpoints, debug bool, logger *asyncLogger) error {
 	dst6Log := netip.AddrPortFrom(netip.AddrFrom16(mdnsIPv6), mdnsPort)
 	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
 	var r dnsReflector
-	sender := udpSender{conn: conn, raw: raw, isIPv6: true}
+	sender := connWriter{ctx: ctx, ep: ep, isIPv6: true, tx: tx}
+	defer sender.closeAll()
 
 	for {
-		n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(rxBuf, oobBuf)
+		n, oobn, flags, srcAddr, err := rx.ReadMsgUDPAddrPort(rxBuf, oobBuf)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -243,10 +303,11 @@ func serveIPv6(ctx context.Context, conn *net.UDPConn, ep *mdnsEndpoints, debug 
 			continue
 		}
 		dstIf := &ep.ifs[dstIdx]
-		sender.dstIndex = dstIf.index
-		sender.dstAddr = dstIf.ipv6Dst
-		sender.oob = dstIf.ipv6OOB
+		sender.dstIdx = dstIdx
 		skipped, sendErr := r.reflect(&sender, msg, info, dstIf.mtu-48)
+		if sendErr != nil {
+			_ = ep.refresh()
+		}
 		logger.logPacket(ep.ifs[srcIdx].name, dstIf.name, srcAddr, dst6Log, msg, info, &r, debug, skipped, sendErr)
 	}
 }
