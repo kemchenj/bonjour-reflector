@@ -30,7 +30,7 @@ type dnsInfo struct {
 	secOff                   [4]int
 	isResp, hasQU            bool
 	removedAAAA, updatedNSEC int
-	keptNonOPT               int
+	keptAN                   int
 }
 
 type srcMapSlot struct {
@@ -89,7 +89,6 @@ func scanDNS(msg []byte) (dnsInfo, bool) {
 				if !info.isResp && msg[next+2]&0x80 != 0 {
 					info.hasQU = true
 				}
-				info.keptNonOPT++
 				off = next + 4
 				continue
 			}
@@ -103,7 +102,9 @@ func scanDNS(msg []byte) (dnsInfo, bool) {
 			}
 			switch rrType {
 			case dnsTypeA, dnsTypeTXT:
-				info.keptNonOPT++
+				if sec == 1 {
+					info.keptAN++
+				}
 			case dnsTypeOPT:
 			case dnsTypeAAAA:
 				info.removedAAAA++
@@ -119,7 +120,9 @@ func scanDNS(msg []byte) (dnsInfo, bool) {
 				if hadAAAA {
 					info.updatedNSEC++
 				}
-				info.keptNonOPT++
+				if sec == 1 {
+					info.keptAN++
+				}
 			default:
 				if prefix, names, tail := rrNameLayout(rrType); names > 0 {
 					pos := rdata + prefix
@@ -135,7 +138,9 @@ func scanDNS(msg []byte) (dnsInfo, bool) {
 						return dnsInfo{}, false
 					}
 				}
-				info.keptNonOPT++
+				if sec == 1 {
+					info.keptAN++
+				}
 			}
 			off = end
 		}
@@ -241,7 +246,7 @@ func (r *dnsReflector) reflect(out datagramWriter, msg []byte, info dnsInfo, max
 	if maxDNSLen > 65507 {
 		maxDNSLen = 65507
 	}
-	if info.removedAAAA > 0 && info.keptNonOPT == 0 && info.isResp {
+	if info.isResp && info.keptAN == 0 {
 		return true, nil
 	}
 	r.buf, r.ends = r.buf[:0], r.ends[:0]
@@ -332,8 +337,15 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 		pos := info.secOff[sec]
 		for range int(u16(src[4+2*sec:])) {
 			saved := len(r.buf)
-			next, wrote := r.emitItem(base, src, sec, pos, !info.isResp)
+			next, wrote, isOPT := r.emitItem(base, src, sec, pos, !info.isResp)
 			if split && len(r.buf)-base > maxDNSLen {
+				if isOPT && info.isResp {
+					// Never split out a standalone OPT-only response packet (ANCOUNT=0)
+					// or promote OPT out of the Additional section (RFC 6891).
+					r.buf = r.buf[:saved]
+					pos = next
+					continue
+				}
 				if saved == base+12 {
 					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
 				}
@@ -343,13 +355,25 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 				}
 				r.ends = append(r.ends, len(r.buf))
 				base = r.startPart(src, info.isResp)
-				next, wrote = r.emitItem(base, src, sec, pos, !info.isResp)
+				saved = len(r.buf)
+				next, wrote, isOPT = r.emitItem(base, src, sec, pos, !info.isResp)
 				if len(r.buf)-base > maxDNSLen {
 					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
 				}
 			}
 			if wrote {
-				p := r.buf[base+4+2*sec:]
+				dstSec := sec
+				// Ensure split response packets always carry at least one Answer RR
+				// (RFC 6762 §18.7; Android MdnsInterfaceSocket drops ANCOUNT=0 responses).
+				if info.isResp && sec > 1 && u16(r.buf[base+6:]) == 0 {
+					if isOPT {
+						r.buf = r.buf[:saved]
+						pos = next
+						continue
+					}
+					dstSec = 1
+				}
+				p := r.buf[base+4+2*dstSec:]
 				putU16(p, u16(p)+1)
 			}
 			pos = next
@@ -380,7 +404,7 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 			if !tailWritten {
 				limit = maxDNSLen - tailBudget
 			}
-			next, wrote := r.emitItem(base, src, 1, pos, true)
+			next, wrote, _ := r.emitItem(base, src, 1, pos, true)
 			if len(r.buf)-base > limit {
 				if tailWritten && saved == base+12 {
 					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
@@ -393,7 +417,7 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 				r.buf[base+2] |= 0x02
 				r.ends = append(r.ends, len(r.buf))
 				base = r.startPart(src, false)
-				next, wrote = r.emitItem(base, src, 1, pos, true)
+				next, wrote, _ = r.emitItem(base, src, 1, pos, true)
 				if len(r.buf)-base > maxDNSLen {
 					return fmt.Errorf("split %d-byte DNS payload (limit %d): single DNS record exceeds %d-byte budget", len(src), maxDNSLen, maxDNSLen)
 				}
@@ -426,7 +450,7 @@ func (r *dnsReflector) packAndWrite(out datagramWriter, src []byte, info dnsInfo
 	return nil
 }
 
-func (r *dnsReflector) emitItem(base int, src []byte, sec, off int, clearQU bool) (int, bool) {
+func (r *dnsReflector) emitItem(base int, src []byte, sec, off int, clearQU bool) (int, bool, bool) {
 	dst := r.buf
 	if sec == 0 {
 		var next int
@@ -436,13 +460,13 @@ func (r *dnsReflector) emitItem(base int, src []byte, sec, off int, clearQU bool
 			dst[len(dst)-2] &^= 0x80
 		}
 		r.buf = dst
-		return next + 4, true
+		return next + 4, true, false
 	}
 	next := inlineNameEnd(src, off)
 	rrType, rdata := u16(src[next:]), next+10
 	rrEnd := rdata + int(u16(src[next+8:]))
 	if rrType == dnsTypeAAAA {
-		return rrEnd, false
+		return rrEnd, false, false
 	}
 	dst, _ = r.writeDNSName(dst, base, src, off)
 	dst = append(dst, src[next:next+8]...)
@@ -464,7 +488,7 @@ func (r *dnsReflector) emitItem(base int, src []byte, sec, off int, clearQU bool
 	}
 	putU16(dst[rdLenPos:], uint16(len(dst)-rdLenPos-2))
 	r.buf = dst
-	return rrEnd, true
+	return rrEnd, true, rrType == dnsTypeOPT
 }
 
 func (r *dnsReflector) writeDNSName(dst []byte, base int, src []byte, off int) ([]byte, int) {
