@@ -18,9 +18,10 @@ type ifaceState struct {
 }
 
 type localIPSnapshot struct {
-	addrs   map[netip.Addr]struct{}
-	ipv4    [2][4]byte
-	hasIPv4 [2]bool
+	addrs    map[netip.Addr]struct{}
+	ipv4     [2][4]byte
+	ipv4Nets [2][]netip.Prefix
+	hasIPv4  [2]bool
 }
 
 type mdnsEndpoints struct {
@@ -77,13 +78,21 @@ func (ep *mdnsEndpoints) refresh() error {
 			}
 			addr = addr.Unmap().WithZone("")
 			snap.addrs[addr] = struct{}{}
-			if addr.Is4() && !snap.hasIPv4[i] {
-				snap.ipv4[i] = addr.As4()
-				snap.hasIPv4[i] = true
+			if addr.Is4() {
+				if ones, bits := ipNet.Mask.Size(); bits == 32 && ones > 0 {
+					snap.ipv4Nets[i] = append(snap.ipv4Nets[i], netip.PrefixFrom(addr, ones).Masked())
+				}
+				if !snap.hasIPv4[i] {
+					snap.ipv4[i] = addr.As4()
+					snap.hasIPv4[i] = true
+				}
 			}
 		}
 		if !snap.hasIPv4[i] && prev != nil && prev.hasIPv4[i] {
 			snap.ipv4[i], snap.hasIPv4[i] = prev.ipv4[i], true
+		}
+		if len(snap.ipv4Nets[i]) == 0 && prev != nil && len(prev.ipv4Nets[i]) > 0 {
+			snap.ipv4Nets[i] = prev.ipv4Nets[i]
 		}
 	}
 	ep.local.Store(snap)
@@ -93,6 +102,19 @@ func (ep *mdnsEndpoints) refresh() error {
 func (ep *mdnsEndpoints) isLocalIP(addr netip.Addr) bool {
 	_, ok := ep.local.Load().addrs[addr.Unmap().WithZone("")]
 	return ok
+}
+
+func (ep *mdnsEndpoints) inIPv4Subnet(idx int, addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if !addr.Is4() {
+		return false
+	}
+	for _, p := range ep.local.Load().ipv4Nets[idx] {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ep *mdnsEndpoints) peerFor(inIfIndex int) (srcIdx, dstIdx int, ok bool) {
@@ -153,7 +175,7 @@ func openIPv4MDNSRx(_ context.Context, ep *mdnsEndpoints) (*net.UDPConn, error) 
 		setIPv4RxOpts,
 		func(fd int) error {
 			for i := range 2 {
-				if err := joinIPv4Multicast(fd, ep.ifs[i].index, snap.ipv4[i]); err != nil {
+				if err := joinIPv4Multicast(fd, ep.ifs[i].index, snap.ipv4[i], mdnsIPv4); err != nil {
 					return fmt.Errorf("join 224.0.0.251 on %s: %w", ep.ifs[i].name, err)
 				}
 			}

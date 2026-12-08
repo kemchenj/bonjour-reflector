@@ -34,8 +34,9 @@ func main() {
 	log.SetPrefix("   ")
 	debug := flag.Bool("debug", false, "Enable pprof server on /debug/pprof/")
 	mdnsDebug := flag.Bool("mdns-debug", false, "Include received mDNS records, multicast destinations and DNS details in live logs")
+	localSend := flag.Bool("localsend", false, "Also reflect LocalSend IPv4 multicast discovery (224.0.0.167:53317); requires root or CAP_NET_RAW")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-debug] [-mdns-debug] <ifaceA> <ifaceB>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [-debug] [-mdns-debug] [-localsend] <ifaceA> <ifaceB>\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -78,19 +79,44 @@ func main() {
 		log.Printf("IPv6 mDNS disabled: %v", err6)
 	}
 
+	var rxLS *net.UDPConn
+	txLS := [2]int{-1, -1}
+	if *localSend {
+		rxLS, err = openIPv4LocalSendRx(ctx, ep)
+		if err != nil {
+			rx4.Close()
+			if rx6 != nil {
+				rx6.Close()
+			}
+			log.Fatalf("Could not open LocalSend RX socket: %v", err)
+		}
+		txLS, err = openIPv4LocalSendTxPair(ep)
+		if err != nil {
+			rxLS.Close()
+			rx4.Close()
+			if rx6 != nil {
+				rx6.Close()
+			}
+			log.Fatalf("Could not open LocalSend TX sockets: %v", err)
+		}
+	}
+
 	if *mdnsDebug {
-		log.Printf("mdns debug ipv4=%v ipv6=%v %s(idx=%d,mtu=%d) <-> %s(idx=%d,mtu=%d)",
-			true, rx6 != nil,
+		log.Printf("mdns debug ipv4=%v ipv6=%v localsend=%v %s(idx=%d,mtu=%d) <-> %s(idx=%d,mtu=%d)",
+			true, rx6 != nil, *localSend,
 			ep.ifs[0].name, ep.ifs[0].index, ep.ifs[0].mtu,
 			ep.ifs[1].name, ep.ifs[1].index, ep.ifs[1].mtu)
 	}
 	log.Printf("reflecting mDNS: %s <-> %s", ep.ifs[0].name, ep.ifs[1].name)
+	if *localSend {
+		log.Printf("reflecting LocalSend (224.0.0.167:%d): %s <-> %s", localSendPort, ep.ifs[0].name, ep.ifs[1].name)
+	}
 
 	logger := newAsyncLogger(os.Stderr, 1024)
 	go refreshLoop(ctx, ep)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -109,11 +135,24 @@ func main() {
 			}
 		}()
 	}
+	if rxLS != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveLocalSend(ctx, rxLS, txLS, ep, *mdnsDebug, logger); err != nil {
+				errCh <- err
+				stop()
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	rx4.Close()
 	if rx6 != nil {
 		rx6.Close()
+	}
+	if rxLS != nil {
+		rxLS.Close()
 	}
 	wg.Wait()
 	logger.close()
