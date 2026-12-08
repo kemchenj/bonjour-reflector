@@ -39,6 +39,10 @@ func TestEndpointsRoutingAndLocalIP(t *testing.T) {
 			netip.MustParseAddr("10.0.20.2"):   {},
 			netip.MustParseAddr("fe80::1"):     {},
 		},
+		ipv4Nets: [2][]netip.Prefix{
+			{netip.MustParsePrefix("192.168.1.0/24")},
+			{netip.MustParsePrefix("10.0.20.0/24")},
+		},
 	}
 	ep.local.Store(snap)
 

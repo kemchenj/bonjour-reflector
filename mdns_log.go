@@ -28,6 +28,8 @@ type logJob struct {
 	debug                    bool
 	rxLen                    int
 	buf                      *[]byte // [rxLen rxDNS][u16+txDNS]...
+	isLocalSend              bool
+	localSend                localSendAnnouncement
 }
 
 type asyncLogger struct {
@@ -94,6 +96,17 @@ func (l *asyncLogger) logPacket(srcIf, dstIf string, srcAddr, dstAddr netip.Addr
 		removedAAAA: info.removedAAAA, updatedNSEC: info.updatedNSEC,
 		sendErr: sendErr, debug: debug, rxLen: rxLen, buf: bp,
 	}
+	l.enqueue(j)
+}
+
+func (l *asyncLogger) logLocalSend(srcIf, dstIf string, srcAddr, dstAddr netip.AddrPort, msg localSendAnnouncement, debug bool, sendErr error) {
+	l.enqueue(logJob{
+		ts: time.Now(), srcIf: srcIf, dstIf: dstIf, srcAddr: srcAddr, dstAddr: dstAddr,
+		sendErr: sendErr, debug: debug, isLocalSend: true, localSend: msg,
+	})
+}
+
+func (l *asyncLogger) enqueue(j logJob) {
 	for {
 		select {
 		case l.jobs <- j:
@@ -110,6 +123,10 @@ func (l *asyncLogger) logPacket(srcIf, dstIf string, srcAddr, dstAddr netip.Addr
 }
 
 func formatLogJob(out *bytes.Buffer, j logJob) {
+	if j.isLocalSend {
+		formatLocalSendJob(out, j)
+		return
+	}
 	ts := j.ts.Format(logTimeFmt)
 	srcStr := formatAddrPort(j.srcAddr)
 	dstStr := ""
@@ -240,9 +257,54 @@ func formatRRValue(msg []byte, rrType uint16, rdata, end int) (string, bool) {
 	return "", false
 }
 
+func formatLocalSendJob(out *bytes.Buffer, j logJob) {
+	ts := j.ts.Format(logTimeFmt)
+	srcStr := formatAddrPortDefault(j.srcAddr, localSendPort)
+	path := fmt.Sprintf("%s (%s) -> %s", j.srcIf, srcStr, j.dstIf)
+	if j.debug {
+		path = fmt.Sprintf("%s (%s) -> %s (%s)", j.srcIf, srcStr, j.dstIf, formatAddrPortDefault(j.dstAddr, localSendPort))
+	}
+	if j.sendErr != nil {
+		fmt.Fprintf(out, "%s    %s    localsend forwarding error: %v\n", ts, path, j.sendErr)
+		return
+	}
+	kind := "response"
+	if j.localSend.isAnnounce() {
+		kind = "announce"
+	}
+	var proto strings.Builder
+	writeSanitized(&proto, []byte(j.localSend.Protocol))
+	fmt.Fprintf(out, "%s    %s    localsend %s %q", ts, path, kind, j.localSend.Alias)
+	if proto.Len() > 0 {
+		fmt.Fprintf(out, " (%s:%d)", proto.String(), j.localSend.Port)
+	} else {
+		fmt.Fprintf(out, " (:%d)", j.localSend.Port)
+	}
+	if j.debug {
+		if j.localSend.Version != "" {
+			var v strings.Builder
+			writeSanitized(&v, []byte(j.localSend.Version))
+			fmt.Fprintf(out, " version=%s", v.String())
+		}
+		if j.localSend.DeviceModel != "" {
+			fmt.Fprintf(out, " model=%q", j.localSend.DeviceModel)
+		}
+		if j.localSend.DeviceType != "" {
+			var t strings.Builder
+			writeSanitized(&t, []byte(j.localSend.DeviceType))
+			fmt.Fprintf(out, " type=%s", t.String())
+		}
+	}
+	out.WriteByte('\n')
+}
+
 func formatAddrPort(ap netip.AddrPort) string {
+	return formatAddrPortDefault(ap, mdnsPort)
+}
+
+func formatAddrPortDefault(ap netip.AddrPort, defaultPort uint16) string {
 	addr := ap.Addr().Unmap().WithZone("")
-	if ap.Port() == mdnsPort {
+	if ap.Port() == defaultPort {
 		return addr.String()
 	}
 	return netip.AddrPortFrom(addr, ap.Port()).String()
