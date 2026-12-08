@@ -255,6 +255,38 @@ func TestReflectAAAARewriteNSECAndEmptySkip(t *testing.T) {
 		t.Fatalf("expected AAAA-only response skip: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
 	}
 
+	// Response with only AAAA in AN and NSEC/OPT in AR must be suppressed (would otherwise emit ANCOUNT=0).
+	v6WithNSEC := newTestDNS(true, 0)
+	v6WithNSEC.addAAAA(1, []string{"v6", "local"}, 120, net.ParseIP("fe80::2"))
+	v6WithNSEC.addNSEC(3, []string{"v6", "local"}, 120, []string{"v6", "local"}, dnsTypeAAAA)
+	v6WithNSEC.addRR(3, dnsTypeOPT, 1440, 0, nil, func() {})
+	infoV6NSEC, _ := scanDNS(v6WithNSEC.buf)
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, v6WithNSEC.buf, infoV6NSEC, 1472); err != nil || !skipped || len(w.msgs) != 0 {
+		t.Fatalf("expected AAAA+AR(NSEC) response skip: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+
+	// Response with originally zero answers (AN=0, AR=NSEC) must be suppressed.
+	noAN := newTestDNS(true, 0)
+	noAN.addNSEC(3, []string{"empty", "local"}, 120, []string{"empty", "local"}, dnsTypeA)
+	infoNoAN, _ := scanDNS(noAN.buf)
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, noAN.buf, infoNoAN, 1472); err != nil || !skipped || len(w.msgs) != 0 {
+		t.Fatalf("expected AN=0 response skip: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+
+	// Negative response with NSEC directly in AN MUST be forwarded (with AAAA bit cleared).
+	negResp := newTestDNS(true, 0)
+	negResp.addNSEC(1, []string{"host", "local"}, 120, []string{"host", "local"}, dnsTypeA, dnsTypeAAAA)
+	infoNeg, _ := scanDNS(negResp.buf)
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, negResp.buf, infoNeg, 1472); err != nil || skipped || len(w.msgs) != 1 {
+		t.Fatalf("expected AN(NSEC) negative response forwarded: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+	if u16(w.msgs[0][6:]) != 1 {
+		t.Fatalf("expected AN=1 on negative response, got %d", u16(w.msgs[0][6:]))
+	}
+
 	// Known-answer continuation query (QD=0, AN=AAAA, TC=0) MUST NOT be skipped (RFC 6762 §7.2).
 	kaOnly := newTestDNS(false, 0)
 	kaOnly.addAAAA(1, []string{"v6", "local"}, 120, net.ParseIP("fe80::2"))
@@ -294,6 +326,57 @@ func TestReflectOversizedSplitResponseAndQuery(t *testing.T) {
 	}
 	if totalAN != 4+25*3 || totalAR != 1 {
 		t.Fatalf("split RR counts = (%d, %d), want (%d, 1)", totalAN, totalAR, 4+25*3)
+	}
+
+	// Oversized response whose AR records spill into a new packet must promote the first
+	// spilled non-OPT RR to AN so no split response packet has ANCOUNT=0, and drop trailing OPT overflow.
+	arSpill := newTestDNS(true, 0)
+	arSpill.addTXT(1, []string{"svc", "_googlecast", "_tcp", "local"}, 120, string(bytes.Repeat([]byte("x"), 140)))
+	arSpill.addA(3, []string{"castbox", "local"}, 120, [4]byte{192, 168, 5, 88})
+	arSpill.addNSEC(3, []string{"castbox", "local"}, 120, []string{"castbox", "local"}, dnsTypeA, dnsTypeAAAA)
+	arSpill.addRR(3, dnsTypeOPT, 1440, 0, nil, func() {})
+	arSpillInfo, ok := scanDNS(arSpill.buf)
+	if !ok {
+		t.Fatal("scanDNS arSpill failed")
+	}
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, arSpill.buf, arSpillInfo, 200); err != nil || skipped || len(w.msgs) < 2 {
+		t.Fatalf("reflect arSpill failed: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+	totalKept := 0
+	for i, part := range w.msgs {
+		if len(part) > 200 {
+			t.Fatalf("arSpill part %d len=%d > 200", i, len(part))
+		}
+		pi, ok := scanDNS(part)
+		if !ok || pi.removedAAAA != 0 || pi.updatedNSEC != 0 {
+			t.Fatalf("arSpill part %d invalid: ok=%v aaaa=%d nsec=%d", i, ok, pi.removedAAAA, pi.updatedNSEC)
+		}
+		if u16(part[6:]) == 0 {
+			t.Fatalf("arSpill part %d has ANCOUNT=0 (AR=%d)", i, u16(part[10:]))
+		}
+		totalKept += int(u16(part[6:])) + int(u16(part[10:]))
+	}
+	if totalKept < 3 {
+		t.Fatalf("arSpill lost non-OPT records: got %d total RRs", totalKept)
+	}
+
+	// Trailing OPT overflow on a response must be dropped without creating an ANCOUNT=0 packet.
+	optOverflow := newTestDNS(true, 0)
+	optOverflow.addA(1, []string{"host", "local"}, 120, [4]byte{192, 168, 5, 26})
+	optOverflow.addRR(3, dnsTypeOPT, 1440, 0, nil, func() {
+		optOverflow.buf = append(optOverflow.buf, bytes.Repeat([]byte{0}, 40)...)
+	})
+	optInfo, ok := scanDNS(optOverflow.buf)
+	if !ok {
+		t.Fatal("scanDNS optOverflow failed")
+	}
+	w.msgs = nil
+	if skipped, err := r.reflect(&w, optOverflow.buf, optInfo, 50); err != nil || skipped || len(w.msgs) != 1 {
+		t.Fatalf("optOverflow expected 1 packet with OPT dropped: skipped=%v err=%v len=%d", skipped, err, len(w.msgs))
+	}
+	if u16(w.msgs[0][6:]) != 1 || u16(w.msgs[0][10:]) != 0 {
+		t.Fatalf("optOverflow counts AN=%d AR=%d, want 1, 0", u16(w.msgs[0][6:]), u16(w.msgs[0][10:]))
 	}
 
 	// Oversized query with Known Answers sets TC=1 on preceding packets (RFC 6762 §7.2) and clears QU.
@@ -456,6 +539,9 @@ func FuzzScanAndReflectDNS(f *testing.F) {
 			}
 			if pi.removedAAAA != 0 || pi.updatedNSEC != 0 {
 				t.Fatalf("emitted part still contains AAAA=%d or unrewritten NSEC=%d", pi.removedAAAA, pi.updatedNSEC)
+			}
+			if pi.isResp && u16(data[4:]) == 0 && u16(part[6:]) == 0 {
+				t.Fatalf("emitted response part has ANCOUNT=0 (NS=%d AR=%d)", u16(part[8:]), u16(part[10:]))
 			}
 		}
 		var out bytes.Buffer
