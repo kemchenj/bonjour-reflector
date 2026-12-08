@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"syscall"
@@ -21,16 +22,16 @@ const (
 var localSendIPv4 = [4]byte{224, 0, 0, 167}
 
 type localSendAnnouncement struct {
-	Alias        string `json:"alias"`
-	Version      string `json:"version"`
-	DeviceModel  string `json:"deviceModel"`
-	DeviceType   string `json:"deviceType"`
-	Fingerprint  string `json:"fingerprint"`
-	Port         int    `json:"port"`
-	Protocol     string `json:"protocol"`
-	Download     bool   `json:"download"`
-	Announcement bool   `json:"announcement"`
-	Announce     bool   `json:"announce"`
+	Alias        string
+	Version      string
+	DeviceModel  string
+	DeviceType   string
+	Fingerprint  string
+	Port         int
+	Protocol     string
+	Download     bool
+	Announcement bool
+	Announce     bool
 }
 
 func (a localSendAnnouncement) isAnnounce() bool {
@@ -38,18 +39,146 @@ func (a localSendAnnouncement) isAnnounce() bool {
 }
 
 func parseLocalSendMsg(payload []byte) (localSendAnnouncement, bool) {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) < 2 || len(payload) > localSendMaxPayload || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+	if len(payload) == 0 || len(payload) > localSendMaxPayload {
+		return localSendAnnouncement{}, false
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(payload))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != jsontext.KindBeginObject {
 		return localSendAnnouncement{}, false
 	}
 	var msg localSendAnnouncement
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
+	for dec.PeekKind() != jsontext.KindEndObject {
+		keyTok, err := dec.ReadToken()
+		if err != nil || keyTok.Kind() != jsontext.KindString {
+			return localSendAnnouncement{}, false
+		}
+		switch keyTok.String() {
+		case "alias":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Alias = v
+		case "version":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Version = v
+		case "deviceModel":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.DeviceModel = v
+		case "deviceType":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.DeviceType = v
+		case "fingerprint":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Fingerprint = v
+		case "protocol":
+			v, ok := readJSONNullableString(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Protocol = v
+		case "port":
+			v, ok := readJSONNullablePort(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Port = v
+		case "download":
+			v, ok := readJSONNullableBool(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Download = v
+		case "announcement":
+			v, ok := readJSONNullableBool(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Announcement = v
+		case "announce":
+			v, ok := readJSONNullableBool(dec)
+			if !ok {
+				return localSendAnnouncement{}, false
+			}
+			msg.Announce = v
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return localSendAnnouncement{}, false
+			}
+		}
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindEndObject {
+		return localSendAnnouncement{}, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return localSendAnnouncement{}, false
 	}
 	if msg.Fingerprint == "" || msg.Port < 1 || msg.Port > 65535 {
 		return localSendAnnouncement{}, false
 	}
 	return msg, true
+}
+
+func readJSONNullableString(dec *jsontext.Decoder) (string, bool) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return "", false
+	}
+	switch tok.Kind() {
+	case jsontext.KindString:
+		return tok.String(), true
+	case jsontext.KindNull:
+		return "", true
+	default:
+		return "", false
+	}
+}
+
+func readJSONNullableBool(dec *jsontext.Decoder) (bool, bool) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return false, false
+	}
+	switch tok.Kind() {
+	case jsontext.KindTrue:
+		return true, true
+	case jsontext.KindFalse, jsontext.KindNull:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func readJSONNullablePort(dec *jsontext.Decoder) (int, bool) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return 0, false
+	}
+	switch tok.Kind() {
+	case jsontext.KindNull:
+		return 0, true
+	case jsontext.KindNumber:
+		n, err := tok.Int()
+		if err != nil || n < 0 || n > 65535 {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
 }
 
 func shouldReflectLocalSend(ep *mdnsEndpoints, srcIdx, dstIdx int, srcAddr netip.Addr) ([4]byte, bool) {

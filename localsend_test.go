@@ -27,13 +27,32 @@ func TestParseLocalSendMsg(t *testing.T) {
 		t.Fatalf("expected valid non-announce response, got ok=%v msg=%+v", ok, msg)
 	}
 
+	// Escapes, Unicode surrogate pairs, nullable optional fields, and nested unknown fields.
+	complexMsg := ` { "alias": "My \"Mac\"\n\u4e2d\u6587\uD83D\uDE80", "deviceModel": null, "deviceType": null, "fingerprint": "fp-1", "port": 53317, "protocol": "https", "announce": true, "extra": {"nested": [1, -2.5e+3, true, false, null, "ok"]} } `
+	msg, ok = parseLocalSendMsg([]byte(complexMsg))
+	if !ok {
+		t.Fatal("expected complex valid JSON to succeed")
+	}
+	if msg.Alias != "My \"Mac\"\n中文🚀" || msg.DeviceModel != "" || !msg.isAnnounce() {
+		t.Fatalf("unexpected complex parsed msg: %+v", msg)
+	}
+
 	for _, bad := range []string{
 		"",
 		"not json",
 		"[]",
+		`{}`,
 		`{"alias":"NoFingerprint","port":53317}`,
 		`{"alias":"BadPort0","fingerprint":"fp","port":0}`,
+		`{"alias":"BadPortNeg","fingerprint":"fp","port":-1}`,
+		`{"alias":"BadPortFloat","fingerprint":"fp","port":53317.5}`,
 		`{"alias":"BadPortHigh","fingerprint":"fp","port":70000}`,
+		`{"alias":"BadPortType","fingerprint":"fp","port":"53317"}`,
+		`{"alias":"BadBoolType","fingerprint":"fp","port":53317,"announce":"yes"}`,
+		`{"alias":"TrailingComma","fingerprint":"fp","port":53317,}`,
+		`{"alias":"TrailingJunk","fingerprint":"fp","port":53317} trailing`,
+		`{"alias":"UnescapedCtrl` + "\n" + `","fingerprint":"fp","port":53317}`,
+		`{"alias":"BadEscape\x","fingerprint":"fp","port":53317}`,
 		`{"alias":"Truncated","fingerprint":"fp","port":53317`,
 	} {
 		if got, ok := parseLocalSendMsg([]byte(bad)); ok {
@@ -45,6 +64,18 @@ func TestParseLocalSendMsg(t *testing.T) {
 	if _, ok := parseLocalSendMsg([]byte(oversized)); ok {
 		t.Fatal("expected oversized payload to be rejected")
 	}
+}
+
+func FuzzParseLocalSendMsg(f *testing.F) {
+	f.Add([]byte(`{"alias":"Mac","fingerprint":"abc","port":53317,"protocol":"https","announce":true}`))
+	f.Add([]byte(`{"alias":"\uD83D\uDE80","fingerprint":"fp","port":1,"extra":{"a":[1,2,3]}}`))
+	f.Add([]byte(`{`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		msg, ok := parseLocalSendMsg(data)
+		if ok && (msg.Fingerprint == "" || msg.Port < 1 || msg.Port > 65535) {
+			t.Fatalf("invalid accepted msg: %+v", msg)
+		}
+	})
 }
 
 func TestShouldReflectLocalSend(t *testing.T) {

@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -32,11 +30,11 @@ func parseInterfaceArgs(args []string) ([2]string, error) {
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds | log.Lmsgprefix)
 	log.SetPrefix("   ")
-	debug := flag.Bool("debug", false, "Enable pprof server on /debug/pprof/")
+	startDebug := registerDebugFlag()
 	mdnsDebug := flag.Bool("mdns-debug", false, "Include received mDNS records, multicast destinations and DNS details in live logs")
 	localSend := flag.Bool("localsend", false, "Also reflect LocalSend IPv4 multicast discovery (224.0.0.167:53317); requires root or CAP_NET_RAW")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-debug] [-mdns-debug] [-localsend] <ifaceA> <ifaceB>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s %s <ifaceA> <ifaceB>\n", os.Args[0], usageFlags)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -45,9 +43,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Invalid arguments: %v", err)
 	}
-	if *debug {
-		go func() { log.Fatalf("pprof server failed: %v", http.ListenAndServe("localhost:6060", nil)) }()
-	}
+	startDebug()
 
 	ep, err := newEndpoints(names)
 	if err != nil {

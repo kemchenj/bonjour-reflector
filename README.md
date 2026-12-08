@@ -16,7 +16,7 @@ Bonjour-reflector runs as a pure-Go, zero-dependency, zero-CGO Layer-3 UDP `:535
 
 ## Installation
 
-Go 1.25 or later is required. No CGO, `libpcap`, or external Go modules are required:
+Go 1.27 or later is required. No CGO, `libpcap`, or external Go modules are required:
 
 ```bash
 go build
@@ -36,7 +36,7 @@ No `sudo` / administrator privileges are required.
 
 ### Flags
 
-- `-debug`: Enable pprof HTTP server on `localhost:6060/debug/pprof/`.
+- `-debug` *(requires `go build -tags debug`)*: Enable pprof HTTP server on `localhost:6060/debug/pprof/`.
 - `-mdns-debug`: Include received mDNS records, multicast destination addresses, DNS details (`q=QM/QU`, `ttl`, `cache_flush`, `class`), and `AAAA`/`NSEC` rewrite counts in live logs (also adds LocalSend metadata when `-localsend` is enabled).
 - `-localsend`: Also reflect [LocalSend](https://localsend.org/) IPv4 multicast discovery (`224.0.0.167:53317`) between the two interfaces, preserving each sender's original source IPv4 address via raw IPv4 sockets (`IP_HDRINCL`) and dropping out-of-subnet packets to prevent reflection loops. Requires `root`/`sudo` on macOS or `CAP_NET_RAW` (e.g. `setcap cap_net_raw+ep ./bonjour-reflector`) on Linux, plus L3 routing and firewall access for `TCP 53317` between the two VLANs. Linux clients on the peer VLAN with strict reverse-path filtering (`rp_filter=1`) may need `rp_filter=2` to accept cross-subnet multicast announcements.
 
