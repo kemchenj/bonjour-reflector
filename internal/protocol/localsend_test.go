@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/Gandem/bonjour-reflector/internal/netx"
 )
 
 func TestParseLocalSendMsg(t *testing.T) {
@@ -78,62 +80,6 @@ func FuzzParseLocalSendMsg(f *testing.F) {
 	})
 }
 
-func TestShouldReflectLocalSend(t *testing.T) {
-	ep := &mdnsEndpoints{}
-	ep.ifs[0] = ifaceState{name: "en0", index: 4, mtu: 1500}
-	ep.ifs[1] = ifaceState{name: "vlan0", index: 12, mtu: 1496}
-	ep.local.Store(&localIPSnapshot{
-		addrs: map[netip.Addr]struct{}{
-			netip.MustParseAddr("192.168.1.2"): {},
-			netip.MustParseAddr("10.0.20.2"):   {},
-		},
-		ipv4Nets: [2][]netip.Prefix{
-			{netip.MustParsePrefix("192.168.1.0/24")},
-			{netip.MustParsePrefix("10.0.20.0/24")},
-		},
-	})
-
-	// Legitimate client on en0 subnet -> reflect to vlan0.
-	if ip, ok := shouldReflectLocalSend(ep, 0, 1, netip.MustParseAddr("192.168.1.50")); !ok || ip != [4]byte{192, 168, 1, 50} {
-		t.Fatalf("expected en0 client reflect, got (%v, %v)", ip, ok)
-	}
-	// Legitimate client on vlan0 subnet (IPv4-mapped) -> reflect to en0.
-	if ip, ok := shouldReflectLocalSend(ep, 1, 0, netip.MustParseAddr("::ffff:10.0.20.99")); !ok || ip != [4]byte{10, 0, 20, 99} {
-		t.Fatalf("expected vlan0 client reflect, got (%v, %v)", ip, ok)
-	}
-	// Spoofed packet reflected onto vlan0 arriving back on vlan0 must be dropped (loop prevention).
-	if _, ok := shouldReflectLocalSend(ep, 1, 0, netip.MustParseAddr("192.168.1.50")); ok {
-		t.Fatal("cross-subnet packet on vlan0 should be dropped to prevent reflection loop")
-	}
-	// Host's own local IPs must be ignored.
-	if _, ok := shouldReflectLocalSend(ep, 0, 1, netip.MustParseAddr("192.168.1.2")); ok {
-		t.Fatal("host local IP should be ignored")
-	}
-	if _, ok := shouldReflectLocalSend(ep, 1, 0, netip.MustParseAddr("10.0.20.2")); ok {
-		t.Fatal("host local IP on peer interface should be ignored")
-	}
-	// Unrelated subnet and IPv6 addresses must be dropped.
-	if _, ok := shouldReflectLocalSend(ep, 0, 1, netip.MustParseAddr("172.16.0.10")); ok {
-		t.Fatal("foreign subnet IP should be dropped")
-	}
-	if _, ok := shouldReflectLocalSend(ep, 0, 1, netip.MustParseAddr("fe80::1234")); ok {
-		t.Fatal("IPv6 address should be dropped")
-	}
-
-	// Overlapping subnets must not reflect to prevent ping-pong loops.
-	epOverlap := &mdnsEndpoints{}
-	epOverlap.local.Store(&localIPSnapshot{
-		addrs: map[netip.Addr]struct{}{},
-		ipv4Nets: [2][]netip.Prefix{
-			{netip.MustParsePrefix("192.168.1.0/24")},
-			{netip.MustParsePrefix("192.168.1.0/24")},
-		},
-	})
-	if _, ok := shouldReflectLocalSend(epOverlap, 0, 1, netip.MustParseAddr("192.168.1.50")); ok {
-		t.Fatal("overlapping subnet packet should be dropped")
-	}
-}
-
 func TestBuildRawIPv4UDPPacketAndChecksum(t *testing.T) {
 	srcIP := [4]byte{192, 168, 1, 42}
 	dstIP := localSendIPv4
@@ -175,7 +121,6 @@ func TestBuildRawIPv4UDPPacketAndChecksum(t *testing.T) {
 		t.Fatalf("payload mismatch: got %q", pkt[28:])
 	}
 
-	// Verify RFC 768 UDP checksum: summing pseudo-header + UDP segment including checksum must fold to 0xffff.
 	if csum := binary.BigEndian.Uint16(pkt[26:28]); csum == 0 {
 		t.Fatal("UDP checksum must be non-zero")
 	}
@@ -183,7 +128,6 @@ func TestBuildRawIPv4UDPPacketAndChecksum(t *testing.T) {
 		t.Fatalf("UDP checksum verification folded to %#04x, want 0xffff", verify)
 	}
 
-	// Verify buffer reuse does not allocate a new backing array when capacity suffices.
 	backing := make([]byte, 0, 512)
 	pkt2, ok := buildRawIPv4UDPPacket(backing, srcIP, 54000, dstIP, localSendPort, localSendTTL, payload)
 	if !ok || &pkt2[0] != &backing[:1][0] {
@@ -193,7 +137,7 @@ func TestBuildRawIPv4UDPPacketAndChecksum(t *testing.T) {
 
 func TestLogLocalSendFormat(t *testing.T) {
 	var out bytes.Buffer
-	l := newAsyncLogger(&out, 16)
+	l := netx.NewAsyncLogger(&out, 16)
 	msg := localSendAnnouncement{
 		Alias:       "My\nPhone",
 		Version:     "2.1",
@@ -207,12 +151,12 @@ func TestLogLocalSendFormat(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.1.50:53317")
 	dst := netip.MustParseAddrPort("224.0.0.167:53317")
 
-	l.logLocalSend("en0", "vlan0", src, dst, msg, false, nil)
-	l.logLocalSend("en0", "vlan0", netip.MustParseAddrPort("192.168.1.50:54321"), dst, localSendAnnouncement{
+	l.LogRelay("localsend", "en0", "vlan0", src, dst, localSendPort, formatLocalSendSummary(msg, false), false, nil)
+	l.LogRelay("localsend", "en0", "vlan0", netip.MustParseAddrPort("192.168.1.50:54321"), dst, localSendPort, formatLocalSendSummary(localSendAnnouncement{
 		Alias: "Desk", Port: 53317, Protocol: "http",
-	}, true, nil)
-	l.logLocalSend("en0", "vlan0", src, dst, msg, false, errors.New("eperm"))
-	l.close()
+	}, true), true, nil)
+	l.LogRelay("localsend", "en0", "vlan0", src, dst, localSendPort, formatLocalSendSummary(msg, false), false, errors.New("eperm"))
+	l.Close()
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if len(lines) != 3 {

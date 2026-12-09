@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"bytes"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Gandem/bonjour-reflector/internal/netx"
 )
 
 func TestAsyncLoggerQueryResponseDebugAndSanitization(t *testing.T) {
@@ -24,9 +26,9 @@ func TestAsyncLoggerQueryResponseDebugAndSanitization(t *testing.T) {
 		}
 		skipped, err := r.reflect(&w, msg, info, 1472)
 		var out bytes.Buffer
-		logger := newAsyncLogger(&out, 16)
-		logger.logPacket("en0", "vlan0", srcAddr, dstAddr, msg, info, &r, debug, skipped, err)
-		logger.close()
+		logger := netx.NewAsyncLogger(&out, 16)
+		logMDNSPacket(logger, "en0", "vlan0", srcAddr, dstAddr, msg, info, &r, debug, skipped, err)
+		logger.Close()
 		return out.String()
 	}
 
@@ -110,7 +112,7 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 
 func TestAsyncLoggerBackpressureDropsAndDrains(t *testing.T) {
 	bw := &blockingWriter{gate: make(chan struct{})}
-	logger := newAsyncLogger(bw, 2)
+	logger := netx.NewAsyncLogger(bw, 2)
 
 	q := newTestDNS(false, 0)
 	q.addQuestion(dnsTypePTR, 1, "_airplay", "_tcp", "local")
@@ -121,15 +123,15 @@ func TestAsyncLoggerBackpressureDropsAndDrains(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.1.23:5353")
 	dst := netip.MustParseAddrPort("224.0.0.251:5353")
 	for range 20 {
-		logger.logPacket("en0", "vlan0", src, dst, q.buf, info, &r, false, false, nil)
+		logMDNSPacket(logger, "en0", "vlan0", src, dst, q.buf, info, &r, false, false, nil)
 	}
 	close(bw.gate)
-	logger.close()
+	logger.Close()
 
 	bw.mu.Lock()
 	out := bw.buf.String()
 	bw.mu.Unlock()
-	if !strings.Contains(out, "Dropped ") || !strings.Contains(out, "mDNS log lines") {
+	if !strings.Contains(out, "Dropped ") || !strings.Contains(out, "log lines") {
 		t.Fatalf("expected drop counter in output, got:\n%s", out)
 	}
 }

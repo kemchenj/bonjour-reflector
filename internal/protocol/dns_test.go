@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+
+	"github.com/Gandem/bonjour-reflector/internal/netx"
 )
 
 type testDNSBuilder struct {
@@ -545,14 +547,14 @@ func FuzzScanAndReflectDNS(f *testing.F) {
 			}
 		}
 		var out bytes.Buffer
-		bp := append([]byte(nil), data...)
-		formatLogJob(&out, logJob{
-			srcIf: "en0", dstIf: "vlan0",
-			srcAddr:     netip.MustParseAddrPort("192.168.1.23:5353"),
-			dstAddr:     netip.MustParseAddrPort("224.0.0.251:5353"),
-			removedAAAA: info.removedAAAA, updatedNSEC: info.updatedNSEC,
-			debug: true, rxLen: len(data), buf: &bp,
-		})
+		formatMDNSJob(
+			&out, "2026/01/02 15:04:05.000000",
+			"en0", "vlan0",
+			netip.MustParseAddrPort("192.168.1.23:5353"),
+			netip.MustParseAddrPort("224.0.0.251:5353"),
+			info.removedAAAA, info.updatedNSEC,
+			nil, true, len(data), data,
+		)
 	})
 }
 
@@ -644,8 +646,8 @@ func BenchmarkDNS_EndToEndWithAsyncLog(b *testing.B) {
 	msg := makeStandardResponse(true, 0)
 	srcAddr := netip.MustParseAddrPort("192.168.1.23:5353")
 	dstAddr := netip.MustParseAddrPort("224.0.0.251:5353")
-	logger := newAsyncLogger(io.Discard, 1024)
-	defer logger.close()
+	logger := netx.NewAsyncLogger(io.Discard, 1024)
+	defer logger.Close()
 	var r dnsReflector
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -655,6 +657,6 @@ func BenchmarkDNS_EndToEndWithAsyncLog(b *testing.B) {
 			b.Fatal("scanDNS failed")
 		}
 		skipped, err := r.reflect(discardDatagrams{}, msg, info, 1472)
-		logger.logPacket("en0", "vlan0", srcAddr, dstAddr, msg, info, &r, false, skipped, err)
+		logMDNSPacket(logger, "en0", "vlan0", srcAddr, dstAddr, msg, info, &r, false, skipped, err)
 	}
 }
