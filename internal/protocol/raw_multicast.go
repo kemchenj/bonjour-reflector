@@ -11,7 +11,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 // rawMulticastSpec is a reusable Protocol implementation for homogeneous IPv4
@@ -29,11 +29,11 @@ type rawMulticastSpec struct {
 func (s rawMulticastSpec) Name() string { return s.name }
 
 func (s rawMulticastSpec) Open(_ context.Context, rt Runtime) (Runner, error) {
-	rx, err := netx.OpenIPv4MulticastRx(rt.Endpoints, s.group, s.port, s.name+"-rx4")
+	rx, err := internal.OpenIPv4MulticastRx(rt.Endpoints, s.group, s.port, s.name+"-rx4")
 	if err != nil {
 		return nil, fmt.Errorf("RX socket: %w", err)
 	}
-	txFDs, err := netx.OpenIPv4RawTxPair(rt.Endpoints)
+	txFDs, err := internal.OpenIPv4RawTxPair(rt.Endpoints)
 	if err != nil {
 		rx.Close()
 		return nil, fmt.Errorf("TX sockets: %w", err)
@@ -90,7 +90,7 @@ func (r *rawMulticastRunner) Run(ctx context.Context) error {
 		if n == 0 || flags&syscall.MSG_TRUNC != 0 {
 			continue
 		}
-		inIf, dstIP, ok := netx.ParseIPv4PktInfo(oobBuf[:oobn])
+		inIf, dstIP, ok := internal.ParseIPv4PktInfo(oobBuf[:oobn])
 		if !ok || dstIP != r.spec.group {
 			continue
 		}
@@ -131,7 +131,7 @@ func (r *rawMulticastRunner) Run(ctx context.Context) error {
 }
 
 type rawTxWriter struct {
-	ep     *netx.Endpoints
+	ep     *internal.Endpoints
 	fds    [2]int
 	txIPv4 [2][4]byte
 	dst    syscall.SockaddrInet4
@@ -155,7 +155,7 @@ func (w *rawTxWriter) ensureFD(dstIdx int) (int, error) {
 		syscall.Close(w.fds[dstIdx])
 		w.fds[dstIdx] = -1
 	}
-	fd, err := netx.OpenIPv4RawTx(w.ep.Ifs[dstIdx].Index, curIP)
+	fd, err := internal.OpenIPv4RawTx(w.ep.Ifs[dstIdx].Index, curIP)
 	if err != nil {
 		return -1, err
 	}
@@ -226,7 +226,7 @@ func buildRawIPv4UDPPacket(buf []byte, srcIP [4]byte, srcPort uint16, dstIP [4]b
 	// IPv4 header (20 bytes). Identification and checksum are left 0 for the kernel.
 	buf[0] = 0x45
 	buf[1] = 0
-	netx.PutRawIPv4TotalLen(buf[2:4], uint16(totalLen))
+	internal.PutRawIPv4TotalLen(buf[2:4], uint16(totalLen))
 	buf[4], buf[5] = 0, 0
 	buf[6], buf[7] = 0, 0
 	buf[8] = ttl

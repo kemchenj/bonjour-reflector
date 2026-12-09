@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 var (
@@ -16,7 +16,7 @@ var (
 	dnsClasses = map[uint16]string{1: "IN", 2: "CS", 3: "CH", 4: "HS", 254: "NONE", 255: "ANY"}
 )
 
-func logMDNSPacket(l *netx.AsyncLogger, srcIf, dstIf string, srcAddr, dstAddr netip.AddrPort, rx []byte, info dnsInfo, r *dnsReflector, debug, skipped bool, sendErr error) {
+func logMDNSPacket(l *internal.AsyncLogger, srcIf, dstIf string, srcAddr, dstAddr netip.AddrPort, rx []byte, info dnsInfo, r *dnsReflector, debug, skipped bool, sendErr error) {
 	if !debug && sendErr == nil && (skipped || (!info.isResp && u16(rx[4:]) == 0)) {
 		return
 	}
@@ -34,7 +34,7 @@ func logMDNSPacket(l *netx.AsyncLogger, srcIf, dstIf string, srcAddr, dstAddr ne
 	}
 	*bp = b
 	removedAAAA, updatedNSEC := info.removedAAAA, info.updatedNSEC
-	l.Enqueue(netx.LogJob{
+	l.Enqueue(internal.LogJob{
 		TS:  time.Now(),
 		Buf: bp,
 		Format: func(out *bytes.Buffer, ts string, data []byte) {
@@ -44,10 +44,10 @@ func logMDNSPacket(l *netx.AsyncLogger, srcIf, dstIf string, srcAddr, dstAddr ne
 }
 
 func formatMDNSJob(out *bytes.Buffer, ts, srcIf, dstIf string, srcAddr, dstAddr netip.AddrPort, removedAAAA, updatedNSEC int, sendErr error, debug bool, rxLen int, data []byte) {
-	srcStr := netx.FormatAddrPort(srcAddr, mdnsPort)
+	srcStr := internal.FormatAddrPort(srcAddr, mdnsPort)
 	dstStr := ""
 	if debug {
-		dstStr = netx.FormatAddrPort(dstAddr, mdnsPort)
+		dstStr = internal.FormatAddrPort(dstAddr, mdnsPort)
 	}
 	if debug && rxLen > 0 {
 		formatDNS(out, ts, fmt.Sprintf("%s rx (%s -> %s)", srcIf, srcStr, dstStr), true, data[:rxLen])
@@ -158,7 +158,7 @@ func formatRRValue(msg []byte, rrType uint16, rdata, end int) (string, bool) {
 			}
 			if len(k) > 0 {
 				var kb strings.Builder
-				netx.WriteSanitized(&kb, k)
+				internal.WriteSanitized(&kb, k)
 				keys = append(keys, kb.String())
 			}
 			pos += 1 + l
@@ -194,7 +194,7 @@ func formatWireName(msg []byte, off, limit int) (string, int, bool) {
 			if b.Len() > 0 {
 				b.WriteByte('.')
 			}
-			netx.WriteSanitized(&b, msg[cur+1:cur+1+l])
+			internal.WriteSanitized(&b, msg[cur+1:cur+1+l])
 			cur += 1 + l
 			continue
 		}

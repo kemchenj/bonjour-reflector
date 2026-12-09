@@ -1,6 +1,6 @@
 //go:build darwin
 
-package netx
+package internal
 
 import (
 	"encoding/binary"

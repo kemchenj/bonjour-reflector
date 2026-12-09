@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 func TestProtocolConstructors(t *testing.T) {
@@ -117,7 +117,7 @@ func TestParseWSDMsg(t *testing.T) {
 
 func TestRelayLogFormats(t *testing.T) {
 	var out bytes.Buffer
-	l := netx.NewAsyncLogger(&out, 16)
+	l := internal.NewAsyncLogger(&out, 16)
 	l.LogRelay("ssdp", "en0", "vlan0",
 		netip.MustParseAddrPort("192.168.1.50:48123"),
 		netip.MustParseAddrPort("239.255.255.250:1900"),

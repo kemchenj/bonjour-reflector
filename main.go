@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
-	"github.com/Gandem/bonjour-reflector/internal/protocol"
+	"github.com/kemchenj/bonjour-reflector/internal"
+	"github.com/kemchenj/bonjour-reflector/internal/protocol"
 )
 
 func parseInterfaceArgs(args []string) ([2]string, error) {
@@ -48,7 +48,7 @@ func main() {
 	}
 	startDebug()
 
-	ep, err := netx.NewEndpoints(names)
+	ep, err := internal.NewEndpoints(names)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger := netx.NewAsyncLogger(os.Stderr, 1024)
+	logger := internal.NewAsyncLogger(os.Stderr, 1024)
 	rt := protocol.Runtime{
 		Endpoints: ep,
 		Logger:    logger,

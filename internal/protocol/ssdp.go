@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"strings"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 const (
@@ -93,7 +93,7 @@ func formatSSDPSummary(msg ssdpMsg, debug bool) string {
 	b.WriteString(msg.Method)
 	if msg.NTS != "" {
 		b.WriteByte(' ')
-		netx.WriteSanitized(&b, []byte(msg.NTS))
+		internal.WriteSanitized(&b, []byte(msg.NTS))
 	}
 	if msg.Target != "" {
 		if msg.Method == "M-SEARCH" {
@@ -101,11 +101,11 @@ func formatSSDPSummary(msg ssdpMsg, debug bool) string {
 		} else {
 			b.WriteString(" nt=")
 		}
-		netx.WriteSanitized(&b, []byte(msg.Target))
+		internal.WriteSanitized(&b, []byte(msg.Target))
 	}
 	if debug && msg.Location != "" {
 		b.WriteString(" location=")
-		netx.WriteSanitized(&b, []byte(msg.Location))
+		internal.WriteSanitized(&b, []byte(msg.Location))
 	}
 	return b.String()
 }
