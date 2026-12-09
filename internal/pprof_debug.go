@@ -1,6 +1,6 @@
 //go:build debug
 
-package main
+package internal
 
 import (
 	"flag"
@@ -9,9 +9,9 @@ import (
 	_ "net/http/pprof"
 )
 
-const usageFlags = "[-debug] [-mdns-debug] [-localsend] [-ssdp] [-wsd]"
+const UsageFlags = "[-debug] [-mdns-debug] [-localsend] [-ssdp] [-wsd]"
 
-func registerDebugFlag() func() {
+func RegisterDebugFlag() func() {
 	debug := flag.Bool("debug", false, "Enable pprof server on /debug/pprof/")
 	return func() {
 		if *debug {

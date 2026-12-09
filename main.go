@@ -31,13 +31,13 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds | log.Lmsgprefix)
 	log.SetPrefix("   ")
 
-	startDebug := registerDebugFlag()
+	startDebug := internal.RegisterDebugFlag()
 	mdnsDebug := flag.Bool("mdns-debug", false, "Include received mDNS records, multicast destinations and DNS details in live logs")
 	localSend := flag.Bool("localsend", false, "Also reflect LocalSend IPv4 multicast discovery (224.0.0.167:53317); requires root or CAP_NET_RAW")
 	ssdp := flag.Bool("ssdp", false, "Also reflect SSDP/UPnP/DLNA IPv4 multicast discovery (239.255.255.250:1900); requires root or CAP_NET_RAW")
 	wsd := flag.Bool("wsd", false, "Also reflect WS-Discovery IPv4 multicast discovery (239.255.255.250:3702); requires root or CAP_NET_RAW")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s %s <ifaceA> <ifaceB>\n", os.Args[0], usageFlags)
+		fmt.Fprintf(os.Stderr, "Usage: %s %s <ifaceA> <ifaceB>\n", os.Args[0], internal.UsageFlags)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
