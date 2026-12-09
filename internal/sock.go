@@ -1,4 +1,4 @@
-package netx
+package internal
 
 import (
 	"context"

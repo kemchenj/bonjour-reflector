@@ -8,7 +8,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 const (
@@ -207,7 +207,7 @@ func formatLocalSendSummary(msg localSendAnnouncement, debug bool) string {
 	}
 	fmt.Fprintf(&b, "%q ", msg.Alias)
 	var proto strings.Builder
-	netx.WriteSanitized(&proto, []byte(msg.Protocol))
+	internal.WriteSanitized(&proto, []byte(msg.Protocol))
 	if proto.Len() > 0 {
 		fmt.Fprintf(&b, "(%s:%d)", proto.String(), msg.Port)
 	} else {
@@ -216,14 +216,14 @@ func formatLocalSendSummary(msg localSendAnnouncement, debug bool) string {
 	if debug {
 		if msg.Version != "" {
 			b.WriteString(" version=")
-			netx.WriteSanitized(&b, []byte(msg.Version))
+			internal.WriteSanitized(&b, []byte(msg.Version))
 		}
 		if msg.DeviceModel != "" {
 			fmt.Fprintf(&b, " model=%q", msg.DeviceModel)
 		}
 		if msg.DeviceType != "" {
 			b.WriteString(" type=")
-			netx.WriteSanitized(&b, []byte(msg.DeviceType))
+			internal.WriteSanitized(&b, []byte(msg.DeviceType))
 		}
 	}
 	return b.String()

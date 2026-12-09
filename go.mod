@@ -1,3 +1,3 @@
-module github.com/Gandem/bonjour-reflector
+module github.com/kemchenj/bonjour-reflector
 
 go 1.27.0

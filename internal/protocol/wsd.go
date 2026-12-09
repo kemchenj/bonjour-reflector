@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"strings"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 const (
@@ -142,10 +142,10 @@ func extractXMLTagBounds(doc []byte, localName string) int {
 
 func formatWSDSummary(msg wsdMsg, debug bool) string {
 	var b strings.Builder
-	netx.WriteSanitized(&b, []byte(msg.Action))
+	internal.WriteSanitized(&b, []byte(msg.Action))
 	if debug && msg.Types != "" {
 		b.WriteString(" types=")
-		netx.WriteSanitized(&b, []byte(msg.Types))
+		internal.WriteSanitized(&b, []byte(msg.Types))
 	}
 	return b.String()
 }

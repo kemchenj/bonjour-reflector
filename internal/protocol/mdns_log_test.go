@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 func TestAsyncLoggerQueryResponseDebugAndSanitization(t *testing.T) {
@@ -26,7 +26,7 @@ func TestAsyncLoggerQueryResponseDebugAndSanitization(t *testing.T) {
 		}
 		skipped, err := r.reflect(&w, msg, info, 1472)
 		var out bytes.Buffer
-		logger := netx.NewAsyncLogger(&out, 16)
+		logger := internal.NewAsyncLogger(&out, 16)
 		logMDNSPacket(logger, "en0", "vlan0", srcAddr, dstAddr, msg, info, &r, debug, skipped, err)
 		logger.Close()
 		return out.String()
@@ -112,7 +112,7 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 
 func TestAsyncLoggerBackpressureDropsAndDrains(t *testing.T) {
 	bw := &blockingWriter{gate: make(chan struct{})}
-	logger := netx.NewAsyncLogger(bw, 2)
+	logger := internal.NewAsyncLogger(bw, 2)
 
 	q := newTestDNS(false, 0)
 	q.addQuestion(dnsTypePTR, 1, "_airplay", "_tcp", "local")

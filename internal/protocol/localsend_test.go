@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 func TestParseLocalSendMsg(t *testing.T) {
@@ -137,7 +137,7 @@ func TestBuildRawIPv4UDPPacketAndChecksum(t *testing.T) {
 
 func TestLogLocalSendFormat(t *testing.T) {
 	var out bytes.Buffer
-	l := netx.NewAsyncLogger(&out, 16)
+	l := internal.NewAsyncLogger(&out, 16)
 	msg := localSendAnnouncement{
 		Alias:       "My\nPhone",
 		Version:     "2.1",

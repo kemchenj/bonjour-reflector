@@ -3,13 +3,13 @@ package protocol
 import (
 	"context"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 // Runtime carries shared infrastructure passed into each Protocol on Open.
 type Runtime struct {
-	Endpoints *netx.Endpoints
-	Logger    *netx.AsyncLogger
+	Endpoints *internal.Endpoints
+	Logger    *internal.AsyncLogger
 	Debug     bool
 }
 

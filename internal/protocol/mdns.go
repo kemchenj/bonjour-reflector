@@ -10,7 +10,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 type mdnsProtocol struct{}
@@ -21,7 +21,7 @@ func (mdnsProtocol) Name() string { return "mdns" }
 
 func (mdnsProtocol) Open(ctx context.Context, rt Runtime) (Runner, error) {
 	ep := rt.Endpoints
-	rx4, err := netx.OpenIPv4MulticastRx(ep, mdnsIPv4, mdnsPort, "mdns-rx4")
+	rx4, err := internal.OpenIPv4MulticastRx(ep, mdnsIPv4, mdnsPort, "mdns-rx4")
 	if err != nil {
 		return nil, fmt.Errorf("IPv4 RX socket: %w", err)
 	}
@@ -30,7 +30,7 @@ func (mdnsProtocol) Open(ctx context.Context, rt Runtime) (Runner, error) {
 		rx4.Close()
 		return nil, fmt.Errorf("IPv4 TX sockets: %w", err)
 	}
-	rx6, err6 := netx.OpenIPv6MulticastRx(ep, mdnsIPv6, mdnsPort, "mdns-rx6")
+	rx6, err6 := internal.OpenIPv6MulticastRx(ep, mdnsIPv6, mdnsPort, "mdns-rx6")
 	var tx6 [2]*net.UDPConn
 	if err6 == nil {
 		tx6, err6 = openIPv6MDNSTxPair(ctx, ep)
@@ -114,11 +114,11 @@ func (r *mdnsRunner) Run(ctx context.Context) error {
 	}
 }
 
-func openIPv4MDNSTxPair(ctx context.Context, ep *netx.Endpoints) ([2]*net.UDPConn, error) {
+func openIPv4MDNSTxPair(ctx context.Context, ep *internal.Endpoints) ([2]*net.UDPConn, error) {
 	var tx [2]*net.UDPConn
 	snap := ep.Local.Load()
 	for i := range 2 {
-		c, err := netx.DialIPv4MulticastTx(ctx, ep.Ifs[i].Index, snap.IPv4[i], mdnsIPv4, mdnsPort, 255)
+		c, err := internal.DialIPv4MulticastTx(ctx, ep.Ifs[i].Index, snap.IPv4[i], mdnsIPv4, mdnsPort, 255)
 		if err != nil {
 			for j := range i {
 				tx[j].Close()
@@ -130,10 +130,10 @@ func openIPv4MDNSTxPair(ctx context.Context, ep *netx.Endpoints) ([2]*net.UDPCon
 	return tx, nil
 }
 
-func openIPv6MDNSTxPair(ctx context.Context, ep *netx.Endpoints) ([2]*net.UDPConn, error) {
+func openIPv6MDNSTxPair(ctx context.Context, ep *internal.Endpoints) ([2]*net.UDPConn, error) {
 	var tx [2]*net.UDPConn
 	for i := range 2 {
-		c, err := netx.DialIPv6MulticastTx(ctx, ep.Ifs[i].Index, ep.Ifs[i].Name, mdnsIPv6, mdnsPort, 255)
+		c, err := internal.DialIPv6MulticastTx(ctx, ep.Ifs[i].Index, ep.Ifs[i].Name, mdnsIPv6, mdnsPort, 255)
 		if err != nil {
 			for j := range i {
 				tx[j].Close()
@@ -147,7 +147,7 @@ func openIPv6MDNSTxPair(ctx context.Context, ep *netx.Endpoints) ([2]*net.UDPCon
 
 type mdnsConnWriter struct {
 	ctx    context.Context
-	ep     *netx.Endpoints
+	ep     *internal.Endpoints
 	isIPv6 bool
 	tx     [2]*net.UDPConn
 	txIPv4 [2][4]byte
@@ -174,7 +174,7 @@ func (w *mdnsConnWriter) ensureConn() (*net.UDPConn, error) {
 			w.tx[i].Close()
 			w.tx[i] = nil
 		}
-		c, err := netx.DialIPv4MulticastTx(w.ctx, w.ep.Ifs[i].Index, curIP, mdnsIPv4, mdnsPort, 255)
+		c, err := internal.DialIPv4MulticastTx(w.ctx, w.ep.Ifs[i].Index, curIP, mdnsIPv4, mdnsPort, 255)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +184,7 @@ func (w *mdnsConnWriter) ensureConn() (*net.UDPConn, error) {
 	if w.tx[i] != nil {
 		return w.tx[i], nil
 	}
-	c, err := netx.DialIPv6MulticastTx(w.ctx, w.ep.Ifs[i].Index, w.ep.Ifs[i].Name, mdnsIPv6, mdnsPort, 255)
+	c, err := internal.DialIPv6MulticastTx(w.ctx, w.ep.Ifs[i].Index, w.ep.Ifs[i].Name, mdnsIPv6, mdnsPort, 255)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +205,7 @@ func (w *mdnsConnWriter) WriteDatagram(payload []byte) error {
 	return nil
 }
 
-func serveMDNSIPv4(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *netx.Endpoints, debug bool, logger *netx.AsyncLogger) error {
+func serveMDNSIPv4(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *internal.Endpoints, debug bool, logger *internal.AsyncLogger) error {
 	dst4 := netip.AddrPortFrom(netip.AddrFrom4(mdnsIPv4), mdnsPort)
 	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
 	var r dnsReflector
@@ -224,7 +224,7 @@ func serveMDNSIPv4(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep 
 		if n == 0 || flags&syscall.MSG_TRUNC != 0 {
 			continue
 		}
-		inIf, dstIP, ok := netx.ParseIPv4PktInfo(oobBuf[:oobn])
+		inIf, dstIP, ok := internal.ParseIPv4PktInfo(oobBuf[:oobn])
 		if !ok || dstIP != mdnsIPv4 {
 			continue
 		}
@@ -247,7 +247,7 @@ func serveMDNSIPv4(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep 
 	}
 }
 
-func serveMDNSIPv6(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *netx.Endpoints, debug bool, logger *netx.AsyncLogger) error {
+func serveMDNSIPv6(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep *internal.Endpoints, debug bool, logger *internal.AsyncLogger) error {
 	dst6Log := netip.AddrPortFrom(netip.AddrFrom16(mdnsIPv6), mdnsPort)
 	rxBuf, oobBuf := make([]byte, 65536), make([]byte, 128)
 	var r dnsReflector
@@ -265,7 +265,7 @@ func serveMDNSIPv6(ctx context.Context, rx *net.UDPConn, tx [2]*net.UDPConn, ep 
 		if n == 0 || flags&syscall.MSG_TRUNC != 0 {
 			continue
 		}
-		inIf, dstIP, ok := netx.ParseIPv6PktInfo(oobBuf[:oobn])
+		inIf, dstIP, ok := internal.ParseIPv6PktInfo(oobBuf[:oobn])
 		if !ok || dstIP != mdnsIPv6 {
 			continue
 		}

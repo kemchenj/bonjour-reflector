@@ -10,7 +10,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/Gandem/bonjour-reflector/internal/netx"
+	"github.com/kemchenj/bonjour-reflector/internal"
 )
 
 type testDNSBuilder struct {
@@ -646,7 +646,7 @@ func BenchmarkDNS_EndToEndWithAsyncLog(b *testing.B) {
 	msg := makeStandardResponse(true, 0)
 	srcAddr := netip.MustParseAddrPort("192.168.1.23:5353")
 	dstAddr := netip.MustParseAddrPort("224.0.0.251:5353")
-	logger := netx.NewAsyncLogger(io.Discard, 1024)
+	logger := internal.NewAsyncLogger(io.Discard, 1024)
 	defer logger.Close()
 	var r dnsReflector
 	b.ReportAllocs()
