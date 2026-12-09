@@ -37,8 +37,12 @@ No `sudo` / administrator privileges are required.
 ### Flags
 
 - `-debug` *(requires `go build -tags debug`)*: Enable pprof HTTP server on `localhost:6060/debug/pprof/`.
-- `-mdns-debug`: Include received mDNS records, multicast destination addresses, DNS details (`q=QM/QU`, `ttl`, `cache_flush`, `class`), and `AAAA`/`NSEC` rewrite counts in live logs (also adds LocalSend metadata when `-localsend` is enabled).
-- `-localsend`: Also reflect [LocalSend](https://localsend.org/) IPv4 multicast discovery (`224.0.0.167:53317`) between the two interfaces, preserving each sender's original source IPv4 address via raw IPv4 sockets (`IP_HDRINCL`) and dropping out-of-subnet packets to prevent reflection loops. Requires `root`/`sudo` on macOS or `CAP_NET_RAW` (e.g. `setcap cap_net_raw+ep ./bonjour-reflector`) on Linux, plus L3 routing and firewall access for `TCP 53317` between the two VLANs. Linux clients on the peer VLAN with strict reverse-path filtering (`rp_filter=1`) may need `rp_filter=2` to accept cross-subnet multicast announcements.
+- `-mdns-debug`: Include received mDNS records, multicast destination addresses, DNS details (`q=QM/QU`, `ttl`, `cache_flush`, `class`), and `AAAA`/`NSEC` rewrite counts in live logs (also adds extra metadata for `-localsend`, `-ssdp`, and `-wsd`).
+- `-localsend`: Reflect [LocalSend](https://localsend.org/) IPv4 multicast discovery (`224.0.0.167:53317`), validating JSON announcements and preserving the original sender's source IPv4/port. Requires L3 routing and firewall access for `TCP 53317`.
+- `-ssdp`: Reflect SSDP / UPnP / DLNA IPv4 multicast discovery (`239.255.255.250:1900`, `M-SEARCH` and `NOTIFY`), preserving the original sender's source IPv4/port so unicast device responses route back directly. Requires L3 routing and firewall access for the devices' unicast UDP responses and HTTP/DLNA ports.
+- `-wsd`: Reflect WS-Discovery IPv4 multicast discovery (`239.255.255.250:3702`, SOAP/XML `Probe`, `Resolve`, `Hello`, `Bye` for Windows network discovery, printers, and ONVIF cameras), preserving the original sender's source IPv4/port.
+
+> **Privileges & `rp_filter` note for `-localsend`, `-ssdp`, and `-wsd`:** These three protocols preserve each sender's original source IPv4 address via raw IPv4 sockets (`IP_HDRINCL`, dropping out-of-subnet packets to prevent reflection loops). Enabling any of them requires `root`/`sudo` on macOS or `CAP_NET_RAW` (`sudo setcap cap_net_raw+ep ./bonjour-reflector`) on Linux. Multi-homed Linux clients on the peer VLAN with strict reverse-path filtering (`rp_filter=1`) may need `rp_filter=2` to accept cross-subnet multicast announcements.
 
 ## Logging & Diagnostics
 

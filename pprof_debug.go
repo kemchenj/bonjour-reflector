@@ -9,7 +9,7 @@ import (
 	_ "net/http/pprof"
 )
 
-const usageFlags = "[-debug] [-mdns-debug] [-localsend]"
+const usageFlags = "[-debug] [-mdns-debug] [-localsend] [-ssdp] [-wsd]"
 
 func registerDebugFlag() func() {
 	debug := flag.Bool("debug", false, "Enable pprof server on /debug/pprof/")

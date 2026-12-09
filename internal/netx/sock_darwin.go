@@ -1,6 +1,6 @@
 //go:build darwin
 
-package main
+package netx
 
 import (
 	"encoding/binary"
@@ -14,8 +14,8 @@ const (
 	ipv6PktInfo     = 0x2e // IPV6_PKTINFO
 )
 
-func ipv6RxSockaddr() syscall.Sockaddr {
-	return &syscall.SockaddrInet6{Port: mdnsPort, Addr: mdnsIPv6}
+func ipv6RxSockaddr(group [16]byte, port uint16) syscall.Sockaddr {
+	return &syscall.SockaddrInet6{Port: int(port), Addr: group}
 }
 
 func setIPv4RxOpts(fd int) error {
@@ -25,8 +25,8 @@ func setIPv4RxOpts(fd int) error {
 	return nil
 }
 
-func setIPv4TxOpts(fd int, _ int, ifIP [4]byte) error {
-	if err := syscall.SetsockoptByte(fd, syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, 255); err != nil {
+func setIPv4TxOpts(fd int, _ int, ifIP [4]byte, ttl byte) error {
+	if err := syscall.SetsockoptByte(fd, syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, ttl); err != nil {
 		return fmt.Errorf("IP_MULTICAST_TTL: %w", err)
 	}
 	if err := syscall.SetsockoptByte(fd, syscall.IPPROTO_IP, syscall.IP_MULTICAST_LOOP, 0); err != nil {
@@ -58,7 +58,8 @@ func setIPv4RawTxOpts(fd int, _ int, ifIP [4]byte) error {
 	return nil
 }
 
-// Darwin raw sockets with IP_HDRINCL expect ip_len in host byte order.
-func putRawIPv4TotalLen(b []byte, totalLen uint16) {
+// PutRawIPv4TotalLen writes the IPv4 total length field in Darwin's IP_HDRINCL
+// host byte order.
+func PutRawIPv4TotalLen(b []byte, totalLen uint16) {
 	binary.NativeEndian.PutUint16(b, totalLen)
 }
